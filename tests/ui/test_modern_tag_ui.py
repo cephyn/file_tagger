@@ -195,6 +195,33 @@ def test_tag_edit_dialog_duplicate_name_keeps_dialog_open(
     assert dialog.isVisible()
 
 
+def test_tag_edit_dialog_rejects_other_exact_duplicate_name(
+    qtbot,
+    monkeypatch,
+) -> None:
+    import file_tagger.file_tag_manager as file_tag_manager
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *_args, **_kwargs: warnings.append(_args),
+    )
+
+    dialog = file_tag_manager.TagEditDialog(
+        tag_name="Work",
+        existing_names={"Work", "work"},
+        excluded_name="Work",
+    )
+    qtbot.addWidget(dialog)
+    dialog.name_input.setText("work")
+
+    dialog.accept()
+
+    assert warnings
+    assert dialog.result() != QDialog.DialogCode.Accepted
+
+
 def test_add_tag_uses_shared_dialog_and_persists_chosen_tag(
     tmp_path: Path,
     qtbot,
