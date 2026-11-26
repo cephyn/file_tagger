@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QDialog, QListWidget, QMainWindow
+from PySide6.QtWidgets import QDialog, QListWidget, QMainWindow, QMessageBox
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
@@ -166,6 +166,33 @@ def test_tag_edit_dialog_assign_random_updates_preview_only(qtbot, monkeypatch) 
 
     assert dialog.selected_color.isValid()
     assert dialog.selected_color != initial_color
+
+
+def test_tag_edit_dialog_duplicate_name_keeps_dialog_open(
+    qtbot,
+    monkeypatch,
+) -> None:
+    import file_tagger.file_tag_manager as file_tag_manager
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *_args, **_kwargs: warnings.append(_args),
+    )
+
+    dialog = file_tag_manager.TagEditDialog(
+        tag_name="contracts",
+        existing_names={"contracts"},
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.accept()
+
+    assert warnings
+    assert dialog.result() != QDialog.DialogCode.Accepted
+    assert dialog.isVisible()
 
 
 def test_add_tag_uses_shared_dialog_and_persists_chosen_tag(
