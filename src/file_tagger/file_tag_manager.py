@@ -107,16 +107,8 @@ class TagEditDialog(QDialog):
         super().__init__(parent)
         self.initially_existing = initial_color is not None
         self.existing_colors = tuple(existing_colors)
-        self.existing_names = {
-            name.strip()
-            for name in existing_names
-            if name and name.strip()
-        }
-        self.excluded_name = (
-            excluded_name.strip()
-            if excluded_name is not None
-            else None
-        )
+        self.existing_names = {name for name in existing_names if name}
+        self.excluded_name = excluded_name
         self._initial_color = (
             QColor(initial_color)
             if initial_color is not None and initial_color.isValid()
@@ -195,10 +187,10 @@ class TagEditDialog(QDialog):
         if not entered_name:
             QMessageBox.warning(self, "Error", "Tag name cannot be blank!")
             return
-        if (
-            entered_name in self.existing_names
-            and entered_name != self.excluded_name
-        ):
+        remaining_names = set(self.existing_names)
+        if self.excluded_name is not None:
+            remaining_names.discard(self.excluded_name)
+        if entered_name in remaining_names:
             QMessageBox.warning(
                 self,
                 "Error",

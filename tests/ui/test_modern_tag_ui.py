@@ -222,6 +222,22 @@ def test_tag_edit_dialog_rejects_other_exact_duplicate_name(
     assert dialog.result() != QDialog.DialogCode.Accepted
 
 
+def test_tag_edit_dialog_preserves_exact_existing_and_excluded_names(
+    qtbot,
+) -> None:
+    import file_tagger.file_tag_manager as file_tag_manager
+
+    dialog = file_tag_manager.TagEditDialog(
+        tag_name=" Work ",
+        existing_names={" Work ", " work ", "Work"},
+        excluded_name=" Work ",
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.existing_names == {" Work ", " work ", "Work"}
+    assert dialog.excluded_name == " Work "
+
+
 def test_add_tag_uses_shared_dialog_and_persists_chosen_tag(
     tmp_path: Path,
     qtbot,
