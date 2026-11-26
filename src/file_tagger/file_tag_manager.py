@@ -1,5 +1,6 @@
 import os
 import logging
+import random
 import traceback
 from collections.abc import Iterable
 from pathlib import Path
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
     QApplication,
     QStyle,
+    QDialogButtonBox,
 )
 from PySide6.QtCore import Qt, QStorageInfo
 from PySide6.QtGui import (
@@ -59,6 +61,141 @@ _ACTIVE_CONTENT_SEARCH_WORKERS: set[ContentSearchWorker] = set()
 
 def hide_scan_progress(progress: QProgressDialog) -> None:
     progress.hide()
+
+
+def generate_random_tag_color(
+    existing_colors: Iterable[str] = (),
+    excluded_color: str | None = None,
+) -> QColor:
+    existing = set()
+    for color in existing_colors:
+        candidate = QColor(color)
+        if candidate.isValid():
+            existing.add(candidate.name().lower())
+
+    if excluded_color:
+        excluded = QColor(excluded_color)
+        if excluded.isValid():
+            existing.discard(excluded.name().lower())
+
+    generated = QColor.fromHsv(0, 128, 180)
+    for _ in range(16):
+        hue = random.randint(0, 359)
+        saturation = random.randint(128, 255)
+        value = random.randint(180, 255)
+        candidate = QColor.fromHsv(hue, saturation, value)
+        if candidate.isValid() and candidate.name().lower() not in existing:
+            return candidate
+        generated = candidate
+
+    if not generated.isValid():
+        return QColor.fromHsv(0, 128, 180)
+    return generated
+
+
+class TagEditDialog(QDialog):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        tag_name: str = "",
+        initial_color: QColor | None = None,
+        existing_colors: Iterable[str] = (),
+    ) -> None:
+        super().__init__(parent)
+        self.initially_existing = initial_color is not None
+        self.existing_colors = tuple(existing_colors)
+        self._initial_color = (
+            QColor(initial_color)
+            if initial_color is not None and initial_color.isValid()
+            else None
+        )
+        self.selected_color = (
+            QColor(self._initial_color)
+            if self._initial_color is not None
+            else generate_random_tag_color(self.existing_colors)
+        )
+
+        self.setWindowTitle("Edit Tag" if self.initially_existing else "Add Tag")
+
+        layout = QVBoxLayout(self)
+
+        name_layout = QHBoxLayout()
+        name_layout.addWidget(QLabel("Tag name:"))
+        self.name_input = QLineEdit(tag_name)
+        name_layout.addWidget(self.name_input)
+        layout.addLayout(name_layout)
+
+        layout.addWidget(QLabel("Preview"))
+        self.preview = QLabel()
+        self.preview.setMinimumHeight(40)
+        self.preview.setToolTip("Selected tag color")
+        layout.addWidget(self.preview)
+
+        button_layout = QHBoxLayout()
+        choose_button = QPushButton("Choose color")
+        choose_button.clicked.connect(self._choose_color)
+        button_layout.addWidget(choose_button)
+
+        random_button = QPushButton("Assign random color")
+        random_button.clicked.connect(self.assign_random_color)
+        button_layout.addWidget(random_button)
+        layout.addLayout(button_layout)
+
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+        self._refresh_preview()
+
+    def generate_random_color(self) -> QColor:
+        own_color = (
+            self._initial_color.name()
+            if self.initially_existing and self._initial_color is not None
+            else None
+        )
+        return generate_random_tag_color(
+            self.existing_colors,
+            excluded_color=own_color,
+        )
+
+    def assign_random_color(self) -> None:
+        color = self.generate_random_color()
+        if color.isValid():
+            self.selected_color = QColor(color)
+            self._refresh_preview()
+
+    def _choose_color(self) -> None:
+        color = QColorDialog.getColor(
+            initial=self.selected_color,
+            parent=self,
+            title="Select Tag Color",
+        )
+        if color.isValid():
+            self.selected_color = QColor(color)
+            self._refresh_preview()
+
+    def accept(self) -> None:
+        if not self.name_input.text().strip():
+            QMessageBox.warning(self, "Error", "Tag name cannot be blank!")
+            return
+        super().accept()
+
+    def get_tag_name(self) -> str:
+        return self.name_input.text().strip()
+
+    def get_selected_color(self) -> QColor:
+        return QColor(self.selected_color)
+
+    def _refresh_preview(self) -> None:
+        self.preview.setStyleSheet(
+            "background-color: "
+            f"{self.selected_color.name()}; "
+            "border: 1px solid #777;"
+        )
 
 
 class HTMLDelegate(QStyledItemDelegate):
