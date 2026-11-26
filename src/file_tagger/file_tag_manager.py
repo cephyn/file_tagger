@@ -107,8 +107,12 @@ class TagEditDialog(QDialog):
         super().__init__(parent)
         self.initially_existing = initial_color is not None
         self.existing_colors = tuple(existing_colors)
-        self.existing_names = {name for name in existing_names if name}
-        self.excluded_name = excluded_name
+        self.existing_names = {
+            str(name).strip() for name in existing_names if str(name).strip()
+        }
+        self.excluded_name = (
+            str(excluded_name).strip() if excluded_name is not None else None
+        )
         self._initial_color = (
             QColor(initial_color)
             if initial_color is not None and initial_color.isValid()

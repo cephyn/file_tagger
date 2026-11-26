@@ -267,7 +267,7 @@ def test_tag_edit_dialog_accepts_exact_excluded_name(
     assert dialog.result() == QDialog.DialogCode.Accepted
 
 
-def test_tag_edit_dialog_preserves_exact_existing_and_excluded_names(
+def test_tag_edit_dialog_trims_names_but_preserves_exact_case(
     qtbot,
 ) -> None:
     import file_tagger.file_tag_manager as file_tag_manager
@@ -279,8 +279,13 @@ def test_tag_edit_dialog_preserves_exact_existing_and_excluded_names(
     )
     qtbot.addWidget(dialog)
 
-    assert dialog.existing_names == {" Work ", " work ", "Work"}
-    assert dialog.excluded_name == " Work "
+    assert dialog.existing_names == {"Work", "work"}
+    assert dialog.excluded_name == "Work"
+
+    dialog.name_input.setText("Work")
+    dialog.accept()
+
+    assert dialog.result() == QDialog.DialogCode.Accepted
 
 
 def test_add_tag_uses_shared_dialog_and_persists_chosen_tag(
