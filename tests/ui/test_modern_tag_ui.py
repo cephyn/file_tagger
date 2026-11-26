@@ -222,6 +222,51 @@ def test_tag_edit_dialog_rejects_other_exact_duplicate_name(
     assert dialog.result() != QDialog.DialogCode.Accepted
 
 
+def test_tag_edit_dialog_rejects_trimmed_existing_name(
+    qtbot,
+    monkeypatch,
+) -> None:
+    import file_tagger.file_tag_manager as file_tag_manager
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *_args, **_kwargs: warnings.append(_args),
+    )
+
+    dialog = file_tag_manager.TagEditDialog(
+        tag_name="",
+        existing_names={" Work "},
+        excluded_name=None,
+    )
+    qtbot.addWidget(dialog)
+    dialog.name_input.setText("Work")
+
+    dialog.accept()
+
+    assert warnings
+    assert dialog.result() != QDialog.DialogCode.Accepted
+
+
+def test_tag_edit_dialog_accepts_exact_excluded_name(
+    qtbot,
+) -> None:
+    import file_tagger.file_tag_manager as file_tag_manager
+
+    dialog = file_tag_manager.TagEditDialog(
+        tag_name="Work",
+        existing_names={"Work"},
+        excluded_name="Work",
+    )
+    qtbot.addWidget(dialog)
+    dialog.name_input.setText("Work")
+
+    dialog.accept()
+
+    assert dialog.result() == QDialog.DialogCode.Accepted
+
+
 def test_tag_edit_dialog_preserves_exact_existing_and_excluded_names(
     qtbot,
 ) -> None:
