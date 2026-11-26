@@ -101,10 +101,22 @@ class TagEditDialog(QDialog):
         tag_name: str = "",
         initial_color: QColor | None = None,
         existing_colors: Iterable[str] = (),
+        existing_names: Iterable[str] = (),
+        excluded_name: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.initially_existing = initial_color is not None
         self.existing_colors = tuple(existing_colors)
+        self.existing_names = {
+            name.strip().lower()
+            for name in existing_names
+            if name and name.strip()
+        }
+        self.excluded_name = (
+            excluded_name.strip().lower()
+            if excluded_name is not None
+            else None
+        )
         self._initial_color = (
             QColor(initial_color)
             if initial_color is not None and initial_color.isValid()
@@ -179,8 +191,20 @@ class TagEditDialog(QDialog):
             self._refresh_preview()
 
     def accept(self) -> None:
-        if not self.name_input.text().strip():
+        entered_name = self.name_input.text().strip()
+        if not entered_name:
             QMessageBox.warning(self, "Error", "Tag name cannot be blank!")
+            return
+        normalized_name = entered_name.lower()
+        if (
+            normalized_name in self.existing_names
+            and normalized_name != self.excluded_name
+        ):
+            QMessageBox.warning(
+                self,
+                "Error",
+                "A tag with this name already exists!",
+            )
             return
         super().accept()
 
@@ -1279,10 +1303,15 @@ class FileTagManager(QMainWindow):
             for tag in self.db_session.query(Tag).all()
             if tag.color
         ]
+        existing_names = [
+            tag.name
+            for tag in self.db_session.query(Tag).all()
+        ]
         dialog = TagEditDialog(
             self,
             tag_name="",
             existing_colors=existing_colors,
+            existing_names=existing_names,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1326,11 +1355,17 @@ class FileTagManager(QMainWindow):
             for existing_tag in self.db_session.query(Tag).all()
             if existing_tag.color
         ]
+        existing_names = [
+            existing_tag.name
+            for existing_tag in self.db_session.query(Tag).all()
+        ]
         dialog = TagEditDialog(
             self,
             tag_name=tag.name,
             initial_color=QColor(tag.color),
             existing_colors=existing_colors,
+            existing_names=existing_names,
+            excluded_name=tag.name,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return

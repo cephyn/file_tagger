@@ -215,6 +215,7 @@ def test_add_tag_uses_shared_dialog_and_persists_chosen_tag(
             tag_name: str = "",
             initial_color: QColor | None = None,
             existing_colors=(),
+            existing_names=(),
         ) -> None:
             assert parent is not None
             assert tag_name == ""
@@ -300,10 +301,14 @@ def test_edit_tag_uses_shared_dialog_and_persists_rename(
             tag_name: str = "",
             initial_color: QColor | None = None,
             existing_colors=(),
+            existing_names=(),
+            excluded_name: str | None = None,
         ) -> None:
             assert parent is not None
             assert tag_name == "work"
             assert initial_color == QColor("#123456")
+            assert "work" in existing_names
+            assert excluded_name == "work"
 
         def exec(self) -> QDialog.DialogCode:
             return QDialog.DialogCode.Accepted
