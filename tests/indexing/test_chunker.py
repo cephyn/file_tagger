@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Iterable
 
-from file_tagger.indexing.chunker import chunk_document
+from file_tagger.indexing.chunker import chunk_document, estimate_token_count
 
 
 @dataclass(frozen=True)
@@ -87,3 +87,10 @@ def test_legacy_chunker_returns_compatible_text_without_changing_coverage() -> N
         overlap_tokens=10,
     )
     assert chunks
+
+
+def test_public_token_estimator_uses_the_chunker_character_rule() -> None:
+    assert estimate_token_count("") == 1
+    assert estimate_token_count("x" * 399) == 100
+    assert estimate_token_count("x" * 400) == 100
+    assert estimate_token_count("x" * 401) == 101

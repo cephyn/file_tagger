@@ -28,7 +28,7 @@ class DocumentChunk(BaseModel):
     content_hash: str = Field(min_length=1)
 
 
-def _estimate_tokens(text: str) -> int:
+def estimate_token_count(text: str) -> int:
     return max(1, math.ceil(len(text) / 4))
 
 
