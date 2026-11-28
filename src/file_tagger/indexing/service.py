@@ -17,7 +17,10 @@ from ..domain.errors import (
     IndexTransactionError,
     ModelIncompatibleError,
 )
-from ..extraction.docling_adapter import ExtractedDocument
+from ..extraction.docling_adapter import (
+    ExtractedDocument,
+    STANDALONE_IMAGE_SUFFIXES,
+)
 from .chunker import DocumentChunk, chunk_document
 from .embedder import EmbeddedChunk, EmbeddingBatchResult, embed_document_chunks
 from .repository import IndexingRepository, JobCheckpoint, JobState
@@ -122,10 +125,15 @@ class IndexingService:
             )
         if not document_state:
             return None
+        include_vision = (
+            Path(checkpoint.extracted.file_path).suffix.casefold()
+            in STANDALONE_IMAGE_SUFFIXES
+        )
         return estimate_cloud_cost(
             checkpoint.chunks,
             document_state,
             provider="gemini",
+            include_vision=include_vision,
         )
 
     def confirm_cloud_cost(self, job_id: int) -> bool:
@@ -143,6 +151,55 @@ class IndexingService:
             index_version=self._index_version,
         )
         if confirmed:
+            source = Path(state.file_path)
+            confirm_vision = getattr(
+                self._extractor,
+                "confirm_gemini_vision",
+                None,
+            )
+            if (
+                callable(confirm_vision)
+                and source.suffix.casefold() in STANDALONE_IMAGE_SUFFIXES
+            ):
+                confirm_vision()
+                vision_lease: str | None = None
+                try:
+                    vision_state = self._repository.begin(job_id)
+                    vision_lease = vision_state.lease_token
+                    if vision_lease is None:
+                        return True
+                    extracted = self._extract(str(source))
+                    if not isinstance(extracted, ExtractedDocument):
+                        return True
+                    chunks = list(self._chunker(extracted.pages))
+                    source_size, source_mtime_ns, source_hash = (
+                        self._source_signature(str(source))
+                    )
+                    self._repository.checkpoint(
+                        job_id,
+                        lease_token=vision_lease,
+                        processed_count=0,
+                        total_count=len(chunks),
+                        extracted=extracted,
+                        chunks=chunks,
+                        extraction_version=self._extraction_version,
+                        model_digest=self._profile.digest,
+                        index_version=self._index_version,
+                        dimensions=self._profile.dimensions,
+                        source_size=source_size,
+                        source_mtime_ns=source_mtime_ns,
+                        source_hash=source_hash,
+                        cloud_confirmed=True,
+                        confirmed_model_digest=self._profile.digest,
+                        confirmed_index_version=self._index_version,
+                    )
+                    self._repository.pause(job_id, lease_token=vision_lease)
+                except (OSError, IndexTransactionError, ValueError):
+                    if vision_lease is not None:
+                        try:
+                            self._repository.pause(job_id, lease_token=vision_lease)
+                        except IndexTransactionError:
+                            pass
             return True
         try:
             self._repository.pause(job_id, lease_token=lease_token)

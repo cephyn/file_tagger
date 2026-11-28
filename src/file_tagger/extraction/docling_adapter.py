@@ -491,10 +491,15 @@ class DoclingAdapter:
         *,
         vision_gateway: Any | None = None,
         vision_profile: object | None = None,
+        allow_gemini_vision: bool = False,
     ) -> None:
         self.converter_factory = converter_factory or _default_converter
         self.vision_gateway = vision_gateway
         self.vision_profile = vision_profile
+        self.allow_gemini_vision = allow_gemini_vision
+
+    def confirm_gemini_vision(self) -> None:
+        self.allow_gemini_vision = True
 
     def extract(self, file_path: str | Path) -> ExtractedDocument:
         path = Path(file_path).expanduser().resolve()
@@ -582,7 +587,18 @@ class DoclingAdapter:
             self.vision_profile
         )
 
-        if profile_supported and self.vision_gateway is not None:
+        gemini_vision = (
+            getattr(self.vision_gateway, "provider", None) == "gemini"
+        )
+        vision_allowed = (
+            not gemini_vision
+            or self.allow_gemini_vision
+        )
+        if (
+            profile_supported
+            and self.vision_gateway is not None
+            and vision_allowed
+        ):
             model = getattr(self.vision_profile, "model")
             try:
                 image_bytes = path.read_bytes()
@@ -642,7 +658,12 @@ class DoclingAdapter:
                     full_markdown=markdown,
                 )
         else:
-            vision_error = "No vision-capable generation model is available."
+            if gemini_vision and not vision_allowed:
+                vision_error = (
+                    "Gemini vision description is awaiting cost approval."
+                )
+            else:
+                vision_error = "No vision-capable generation model is available."
 
         markdown = (
             f"# {path.name}\n\n"
@@ -685,9 +706,11 @@ def extract_document(
     converter_factory: ConverterFactory | None = None,
     vision_gateway: Any | None = None,
     vision_profile: object | None = None,
+    allow_gemini_vision: bool = False,
 ) -> ExtractedDocument:
     return DoclingAdapter(
         converter_factory,
         vision_gateway=vision_gateway,
         vision_profile=vision_profile,
+        allow_gemini_vision=allow_gemini_vision,
     ).extract(file_path)

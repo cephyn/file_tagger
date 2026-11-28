@@ -2040,7 +2040,8 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
 
     class CachedLookup:
         def lookup(self, *args: Any, **kwargs: Any) -> CachedTagRecommendations:
-            del args, kwargs
+            del args
+            assert kwargs["candidate_set_digest"] is None
             return cached
 
     class CountingEmbeddingGateway:

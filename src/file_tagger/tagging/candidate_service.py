@@ -242,8 +242,7 @@ async def recommend_tags_async(
                 if isinstance(existing_tag, str) and existing_tag.strip()
             )
         )
-        early_candidate_set_digest = _candidate_set_digest(early_existing)
-        if cache is not None and not force_refresh:
+        if gemini_tag_analysis and cache is not None and not force_refresh:
             cached = cache.lookup(
                 file_hash,
                 file_id=file_id,
@@ -252,7 +251,7 @@ async def recommend_tags_async(
                 extraction_version=extraction_version,
                 candidate_model_digest=resolved_candidate_digest,
                 decision_model_digest=resolved_decision_digest,
-                candidate_set_digest=early_candidate_set_digest,
+                candidate_set_digest=None,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
             )

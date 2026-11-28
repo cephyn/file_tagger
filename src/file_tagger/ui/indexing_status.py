@@ -86,6 +86,8 @@ class IndexingStatus(QWidget):
         self._completed = False
         self._last_result: Any | None = None
         self._closing = False
+        self._cost_confirmation_pending = False
+        self._resume_after_confirmation_job_id: int | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -364,6 +366,7 @@ class IndexingStatus(QWidget):
         self.cancel_button.setEnabled(False)
         status = str(getattr(result, "status", "completed"))
         if status == "awaiting_confirmation":
+            self._cost_confirmation_pending = True
             active_service = self._active_service
             estimate_method = getattr(active_service, "cloud_cost_estimate", None)
             job_id = getattr(result, "job_id", self._job_id)
@@ -405,6 +408,11 @@ class IndexingStatus(QWidget):
             return
         self._terminal_state(result)
 
+    def cancel_cost_confirmation(self) -> None:
+        self._cost_confirmation_pending = False
+        if self._worker is None and self._pending:
+            self._start_next()
+
     def confirm_cloud_cost(self, job_id: int) -> bool:
         confirm_method = getattr(
             self._active_service,
@@ -424,7 +432,11 @@ class IndexingStatus(QWidget):
             self.progress_bar.value(),
             "Gemini cost confirmation accepted; resuming indexing.",
         )
-        self._run_job(job_id)
+        self._cost_confirmation_pending = False
+        if self._worker is not None and self._worker.isRunning():
+            self._resume_after_confirmation_job_id = job_id
+        else:
+            self._run_job(job_id)
         return True
 
     def _terminal_state(self, result: Any) -> None:
@@ -478,7 +490,11 @@ class IndexingStatus(QWidget):
         if not self._is_current_worker(worker, generation):
             return
         self._worker = None
-        if self._pending and not self._closing:
+        if self._resume_after_confirmation_job_id is not None:
+            job_id = self._resume_after_confirmation_job_id
+            self._resume_after_confirmation_job_id = None
+            self._run_job(job_id)
+        elif self._pending and not self._closing and not self._cost_confirmation_pending:
             self._start_next()
         elif not self._closing:
             self.resume_button.setEnabled(

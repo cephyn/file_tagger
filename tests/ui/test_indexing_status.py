@@ -930,6 +930,21 @@ def test_indexing_menu_exposes_resume_inventory_and_safe_cleanup(qtbot) -> None:
     assert "Reindex All Files" in labels
 
 
+def test_confirming_batch_does_not_resume_again_while_worker_is_running(
+    qtbot,
+) -> None:
+    status = IndexingStatus(CancellationService())
+    qtbot.addWidget(status)
+    status._active_service = SimpleNamespace(
+        confirm_cloud_cost=lambda job_id: job_id == 41
+    )
+    status._worker = SimpleNamespace(isRunning=lambda: True)
+
+    assert status.confirm_cloud_cost(41) is True
+    assert getattr(status, "_resume_after_confirmation_job_id", None) == 41
+    status._worker = None
+
+
 def test_indexing_status_emits_cost_confirmation_before_completion(qtbot) -> None:
     estimate = estimate_cloud_cost(
         [

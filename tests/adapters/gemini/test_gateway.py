@@ -50,9 +50,11 @@ class FakeModels:
 class FakeAio:
     def __init__(self) -> None:
         self.models = FakeModels()
+        self.decision_calls: list[dict[str, object]] = []
         self.decisions = SimpleNamespace(create=self._create_decision)
 
     async def _create_decision(self, **kwargs):
+        self.decision_calls.append(kwargs)
         questions = kwargs["questions"]
         answers = {
             name: SimpleNamespace(
@@ -158,13 +160,12 @@ def test_readiness_probe_uses_exact_embedding_model_and_768_dimensions() -> None
     )
 
     assert report.available is True
-    call = client.aio.models.embed_calls[0]
-    assert call["model"] == "gemini-embedding-2"
-    assert call["config"].output_dimensionality == 768
-    assert call["config"].auto_truncate is None
+    assert client.aio.models.embed_calls == []
+    assert client.aio.models.chat_calls == []
+    assert client.aio.decision_calls == []
 
 
-def test_readiness_authentication_failure_is_sanitized_and_blocking() -> None:
+def test_readiness_does_not_make_an_authentication_probe() -> None:
     client = FakeClient()
 
     async def unauthorized(**kwargs):
@@ -178,20 +179,18 @@ def test_readiness_authentication_failure_is_sanitized_and_blocking() -> None:
     client.aio.models.embed_content = unauthorized
     gateway = GeminiGateway("test-key", client=client)
 
-    with pytest.raises(GeminiAuthenticationError) as caught:
-        asyncio.run(
-            gateway.readiness(
-                {
-                    "embedding": GEMINI_EMBEDDING_MODEL,
-                    "decision": GEMINI_DECISION_MODEL,
-                    "generation": GEMINI_GENERATION_MODEL,
-                }
-            )
+    report = asyncio.run(
+        gateway.readiness(
+            {
+                "embedding": GEMINI_EMBEDDING_MODEL,
+                "decision": GEMINI_DECISION_MODEL,
+                "generation": GEMINI_GENERATION_MODEL,
+            }
         )
+    )
 
-    assert "test-key" not in str(caught.value)
-    assert "authorization" not in str(caught.value).lower()
-    assert caught.value.__cause__ is None
+    assert report.available is True
+    assert client.aio.models.embed_calls == []
 
 
 @pytest.mark.parametrize("text", ["source text", ["one", "two"]])

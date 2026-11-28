@@ -424,6 +424,14 @@ class FileTagManager(QMainWindow):
             return
         dialog = CloudCostConfirmationDialog(estimate, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            indexing_status = getattr(self, "indexing_status", None)
+            cancel_method = (
+                getattr(indexing_status, "cancel_cost_confirmation", None)
+                if indexing_status is not None
+                else None
+            )
+            if callable(cancel_method):
+                cancel_method()
             self._set_modern_index_status(
                 "Gemini processing is cancelled; the indexing job remains resumable."
             )

@@ -112,6 +112,39 @@ def test_standalone_image_uses_vision_description(tmp_path: Path) -> None:
     assert gateway.calls[0]["messages"][1]["images"][0] == source.read_bytes()
 
 
+def test_standalone_gemini_image_defers_vision_before_confirmation(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "item.png"
+    source.write_bytes(b"\x89PNG\r\nsample-image")
+
+    class GeminiVisionGateway:
+        provider = "gemini"
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def chat(self, model, *, messages, schema=None):
+            del model, messages, schema
+            self.calls.append("paid-vision-call")
+            return "should not be called"
+
+    gateway = GeminiVisionGateway()
+
+    document = extract_document(
+        source,
+        vision_gateway=gateway,
+        vision_profile=SimpleNamespace(
+            model="gemini-4-hydrogen",
+            capabilities=("completion", "vision"),
+        ),
+        allow_gemini_vision=False,
+    )
+
+    assert document.parser == "metadata"
+    assert gateway.calls == []
+
+
 def test_standalone_image_without_vision_model_is_metadata_indexable(
     tmp_path: Path,
 ) -> None:

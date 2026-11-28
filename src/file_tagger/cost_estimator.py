@@ -17,7 +17,7 @@ MILLION = Decimal("1000000")
 
 @dataclass(frozen=True, slots=True)
 class CostBreakdown:
-    role: Literal["embedding", "candidate", "decision", "output"]
+    role: Literal["embedding", "candidate", "decision", "vision", "output"]
     model: str
     input_tokens: int
     output_tokens: int
@@ -76,6 +76,8 @@ class CloudCostEstimate:
     requires_confirmation: bool
     assumptions: tuple[str, ...]
     breakdown: tuple[CostBreakdown, ...]
+    vision_input_tokens: int = 0
+    vision_output_tokens: int = 0
 
     @property
     def expected_usd(self) -> Decimal:
@@ -92,6 +94,7 @@ def estimate_cloud_cost(
     provider: str,
     *,
     pricing: CloudPricingTable | None = None,
+    include_vision: bool = False,
 ) -> CloudCostEstimate:
     if provider not in ("ollama", "gemini"):
         raise ValueError("Provider must be 'ollama' or 'gemini'.")
@@ -122,7 +125,10 @@ def estimate_cloud_cost(
     embedding_tokens = sum(estimate_token_count(chunk.text) for chunk in chunks)
     candidate_input_tokens = document_tokens + 16
     decision_input_tokens = document_tokens + 32
-    expected_output_tokens = 512
+    tag_output_tokens = 512
+    vision_input_tokens = 1024 if include_vision else 0
+    vision_output_tokens = 512 if include_vision else 0
+    expected_output_tokens = tag_output_tokens + vision_output_tokens
 
     embedding_usd = (
         Decimal(embedding_tokens) / MILLION
@@ -136,12 +142,25 @@ def estimate_cloud_cost(
         Decimal(decision_input_tokens) / MILLION
         * selected_pricing.decision_input_usd_per_million
     )
-    output_usd = (
-        Decimal(expected_output_tokens) / MILLION
+    tag_output_usd = (
+        Decimal(tag_output_tokens) / MILLION
+        * selected_pricing.generation_output_usd_per_million
+    )
+    vision_input_usd = (
+        Decimal(vision_input_tokens) / MILLION
+        * selected_pricing.generation_input_usd_per_million
+    )
+    vision_output_usd = (
+        Decimal(vision_output_tokens) / MILLION
         * selected_pricing.generation_output_usd_per_million
     )
     expected = _rounded_usd(
-        embedding_usd + candidate_usd + decision_usd + output_usd
+        embedding_usd
+        + candidate_usd
+        + decision_usd
+        + tag_output_usd
+        + vision_input_usd
+        + vision_output_usd
     )
     minimum = _rounded_usd(
         expected * selected_pricing.minimum_multiplier
@@ -172,12 +191,25 @@ def estimate_cloud_cost(
             output_tokens=0,
             usd=_rounded_usd(decision_usd),
         ),
+        *(
+            (
+                CostBreakdown(
+                    role="vision",
+                    model=GEMINI_GENERATION_MODEL,
+                    input_tokens=vision_input_tokens,
+                    output_tokens=vision_output_tokens,
+                    usd=_rounded_usd(vision_input_usd + vision_output_usd),
+                ),
+            )
+            if include_vision
+            else ()
+        ),
         CostBreakdown(
             role="output",
             model=GEMINI_GENERATION_MODEL,
             input_tokens=0,
-            output_tokens=expected_output_tokens,
-            usd=_rounded_usd(output_usd),
+            output_tokens=tag_output_tokens,
+            usd=_rounded_usd(tag_output_usd),
         ),
     )
 
@@ -185,6 +217,11 @@ def estimate_cloud_cost(
         "Token counts use 1 token per 4 characters.",
         "The estimate includes 16 candidate instructions and 32 decision instructions.",
         "The output reserve is 512 tokens.",
+        *(
+            ("Standalone Gemini vision is estimated with 1,024 input and 512 output reserve tokens.",)
+            if include_vision
+            else ()
+        ),
         "Provider tokenization, retries, free tier, caching, tax, and actual output length may change the bill.",
     )
     return CloudCostEstimate(
