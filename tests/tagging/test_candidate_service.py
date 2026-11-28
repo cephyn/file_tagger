@@ -16,6 +16,7 @@ from file_tagger.domain.errors import (
     EmbeddingContextRejectedError,
     GenerationContextRejectedError,
     GeminiUnavailableError,
+    CloudCostConfirmationRequiredError,
 )
 from file_tagger.ollama.readiness import ReadinessReport, RequiredModels
 from file_tagger.infrastructure.database import create_session_factory, upgrade_database
@@ -39,6 +40,7 @@ from file_tagger.tagging.candidate_service import (
     _generate_candidates,
     _split_document_state_text,
     recommend_tags,
+    recommend_tags_async,
 )
 
 
@@ -175,6 +177,7 @@ def test_gemini_candidate_and_decision_models_use_injected_gateways() -> None:
         gateway=candidate_gateway,
         decision_gateway=selected_decision_gateway,
         semantic_limit=12,
+        cost_confirmed=True,
     )
 
     assert [call["model"] for call in candidate_gateway.chat_calls] == [
@@ -1953,3 +1956,147 @@ def test_production_tag_suggester_uses_query_aware_fts_without_embedding_profile
     assert "gardening-only" not in selected
     assert sum(not item.is_new for item in result.decisions) == 12
     assert sum(item.is_new for item in result.decisions) == 12
+
+
+def test_gemini_tag_analysis_requires_confirmation_before_embedding_or_chat() -> None:
+    class CountingEmbeddingGateway:
+        provider = "gemini"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role="embedding",
+                model=model,
+                digest="embedding-digest",
+                context_length=2_048,
+                dimensions=768,
+                capabilities=("embedding",),
+            )
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, kwargs
+            self.embed_calls += 1
+            return (tuple(0.0 for _ in range(768)),)
+
+    candidate_gateway = FakeGateway(["research"])
+    candidate_gateway.provider = "gemini"
+    embedding_gateway = CountingEmbeddingGateway()
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="sha256:gemini",
+        context_length=2_048,
+        dimensions=768,
+    )
+
+    with pytest.raises(CloudCostConfirmationRequiredError) as exc_info:
+        asyncio.run(
+            recommend_tags_async(
+                "document state",
+                file_hash="preflight-file",
+                extraction_version="tag-v1",
+                search=FakeSearch([]),
+                candidate_model="gemini-4-hydrogen",
+                decision_model="gemini-decision-1",
+                gateway=candidate_gateway,
+                decision_gateway=candidate_gateway,
+                embedding_gateway=embedding_gateway,
+                embedding_profile=profile,
+                cost_confirmed=False,
+            )
+        )
+
+    assert exc_info.value.estimate.provider == "gemini"
+    assert embedding_gateway.embed_calls == 0
+    assert candidate_gateway.chat_calls == []
+    assert candidate_gateway.decision_calls == []
+
+
+def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> None:
+    cached = CachedTagRecommendations(
+        file_hash="cached-file",
+        document_state_digest="cached-document",
+        extraction_version="tag-v1",
+        candidate_model_digest="generation-digest",
+        decision_model_digest="decision-digest",
+        candidate_set_digest="cached-candidates",
+        max_candidates=24,
+        confirmation_threshold=0.7,
+        decisions=(
+            TagDecision(
+                tag="cached",
+                decision="accept",
+                confidence=0.9,
+            ),
+        ),
+    )
+
+    class CachedLookup:
+        def lookup(self, *args: Any, **kwargs: Any) -> CachedTagRecommendations:
+            del args, kwargs
+            return cached
+
+    class CountingEmbeddingGateway:
+        provider = "gemini"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role="embedding",
+                model=model,
+                digest="embedding-digest",
+                context_length=2_048,
+                dimensions=768,
+            )
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, kwargs
+            self.embed_calls += 1
+            return (tuple(0.0 for _ in range(768)),)
+
+    candidate_gateway = FakeGateway(["unused"])
+    candidate_gateway.provider = "gemini"
+    embedding_gateway = CountingEmbeddingGateway()
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="sha256:gemini",
+        context_length=2_048,
+        dimensions=768,
+    )
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="cached-file",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="gemini-4-hydrogen",
+            decision_model="gemini-decision-1",
+            cache=CachedLookup(),
+            gateway=candidate_gateway,
+            decision_gateway=candidate_gateway,
+            embedding_gateway=embedding_gateway,
+            embedding_profile=profile,
+            cost_confirmed=False,
+        )
+    )
+
+    assert result.decisions == cached.decisions
+    assert embedding_gateway.embed_calls == 0
+    assert candidate_gateway.chat_calls == []
+    assert candidate_gateway.decision_calls == []

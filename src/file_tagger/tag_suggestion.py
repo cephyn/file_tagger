@@ -30,9 +30,13 @@ from .tagging.cache import (
 )
 from .tagging.candidate_service import CandidateService
 from .extraction.docling_adapter import extract_document
-from .domain.errors import GeminiUnavailableError
+from .domain.errors import (
+    CloudCostConfirmationRequiredError,
+    GeminiUnavailableError,
+)
 from .adapters.ollama.gateway import OllamaGateway
 from .adapters.gemini.gateway import GEMINI_EMBEDDING_MODEL
+from .ui.cost_confirmation import CloudCostConfirmationDialog
 
 
 MAX_DOCUMENT_STATE_SAMPLE_BYTES = 16 * 1024
@@ -192,6 +196,7 @@ class TagSuggester:
         file_path: str,
         *,
         force_refresh: bool = False,
+        cost_confirmed: bool = False,
     ) -> CachedTagRecommendations:
         """Return typed recommendations without applying any tags."""
         document_state = _document_state(file_path)
@@ -203,6 +208,7 @@ class TagSuggester:
                 "extraction_version": TAG_SUGGESTION_EXTRACTION_VERSION,
                 "file_path": canonical_path,
                 "force_refresh": force_refresh,
+                "cost_confirmed": cost_confirmed,
             }
             if isinstance(self._candidate_service, CandidateService):
                 recommend_kwargs["existing_tags"] = _existing_tag_names(
@@ -353,6 +359,7 @@ class TagSuggester:
                 file_path=canonical_path,
                 force_refresh=force_refresh,
                 embedding_profile=embedding_profile,
+                cost_confirmed=cost_confirmed,
                 existing_tags=_existing_tag_names(
                     self.db_session if self.db_session is not None else search_session
                 ),
@@ -393,6 +400,15 @@ class TagSuggester:
                 decision.tag: decision.confidence
                 for decision in (*result.accepted, *result.review)
             }
+        except CloudCostConfirmationRequiredError as exc:
+            dialog = CloudCostConfirmationDialog(exc.estimate, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.analyze_file(
+                    force_refresh=force_refresh,
+                    cost_confirmed=True,
+                )
+            else:
+                self._update_progress("Cost confirmation cancelled", 0)
         except Exception as e:
             print(f"Error suggesting tags for {file_path}: {str(e)}")
             return {}
@@ -823,7 +839,12 @@ class TagSuggestionDialog(QDialog):
         dialog = TagExplanationDialog(tag_name, confidence, explanation, self)
         dialog.exec()
         
-    def analyze_file(self, force_refresh: bool = False) -> None:
+    def analyze_file(
+        self,
+        force_refresh: bool = False,
+        *,
+        cost_confirmed: bool = False,
+    ) -> None:
         """Analyze the file with the local candidate and decision services."""
         try:
             self._update_progress(
@@ -833,6 +854,7 @@ class TagSuggestionDialog(QDialog):
             result = self.tag_suggester.recommend_tags_for_file(
                 self.file_path,
                 force_refresh=force_refresh,
+                cost_confirmed=cost_confirmed,
             )
             self.explanation_text = (
                 "Suggestions are based on typed local System One decisions. "

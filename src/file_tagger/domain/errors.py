@@ -30,6 +30,16 @@ class GeminiAuthenticationError(FileTaggerError):
     """Raised when Gemini authentication fails."""
 
 
+class CloudCostConfirmationRequiredError(FileTaggerError):
+    """Raised when a Gemini operation needs explicit local preflight approval."""
+
+    def __init__(self, estimate: object) -> None:
+        super().__init__(
+            "Gemini cloud processing requires cost preflight confirmation."
+        )
+        self.estimate = estimate
+
+
 class ModelMissingError(FileTaggerError):
     """Raised when a required Ollama model is not installed."""
 

@@ -9,6 +9,7 @@ import unicodedata
 
 from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter
 
+from ..cost_estimator import estimate_cloud_cost
 from ..adapters.gemini.gateway import (
     GEMINI_DECISION_MODEL,
     GEMINI_EMBEDDING_MODEL,
@@ -20,6 +21,7 @@ from ..domain.errors import (
     EmbeddingContextRejectedError,
     GenerationContextRejectedError,
     GeminiUnavailableError,
+    CloudCostConfirmationRequiredError,
 )
 from .cache import CachedTagRecommendations, TagRecommendationCache
 from .decision_service import (
@@ -112,6 +114,7 @@ def recommend_tags(
     file_path: str | None = None,
     force_refresh: bool = False,
     existing_tags: Sequence[str] = (),
+    cost_confirmed: bool = False,
 ) -> CachedTagRecommendations:
     return _run_sync(
         recommend_tags_async(
@@ -138,6 +141,7 @@ def recommend_tags(
             file_path=file_path,
             force_refresh=force_refresh,
             existing_tags=existing_tags,
+            cost_confirmed=cost_confirmed,
         )
     )
 
@@ -167,6 +171,7 @@ async def recommend_tags_async(
     file_path: str | None = None,
     force_refresh: bool = False,
     existing_tags: Sequence[str] = (),
+    cost_confirmed: bool = False,
 ) -> CachedTagRecommendations:
     _validate_request(
         document_state=document_state,
@@ -214,6 +219,59 @@ async def recommend_tags_async(
     selected_embedding_gateway = embedding_gateway or selected_gateway
     document_state_digest = hashlib.sha256(document_state.encode("utf-8")).hexdigest()
     try:
+        gemini_tag_analysis = (
+            candidate_model.strip() == GEMINI_GENERATION_MODEL
+            or decision_model.strip() == GEMINI_DECISION_MODEL
+        )
+        resolved_candidate_digest = await _model_digest(
+            selected_gateway,
+            role="generation",
+            model=candidate_model,
+            digest=candidate_model_digest,
+        )
+        resolved_decision_digest = await _model_digest(
+            selected_decision_gateway,
+            role="decision",
+            model=decision_model,
+            digest=decision_model_digest,
+        )
+        early_existing = tuple(
+            dict.fromkeys(
+                existing_tag
+                for existing_tag in existing_tags
+                if isinstance(existing_tag, str) and existing_tag.strip()
+            )
+        )
+        early_candidate_set_digest = _candidate_set_digest(early_existing)
+        if cache is not None and not force_refresh:
+            cached = cache.lookup(
+                file_hash,
+                file_id=file_id,
+                file_path=file_path,
+                document_state_digest=document_state_digest,
+                extraction_version=extraction_version,
+                candidate_model_digest=resolved_candidate_digest,
+                decision_model_digest=resolved_decision_digest,
+                candidate_set_digest=early_candidate_set_digest,
+                max_candidates=max_candidates,
+                confirmation_threshold=confirmation_threshold,
+            )
+            if cached is not None:
+                refreshed = _refresh_cached_spelling(
+                    cached,
+                    early_existing,
+                    _existing_tag_spelling(early_existing),
+                )
+                if refreshed != cached:
+                    cache.store(refreshed)
+                return refreshed
+        if gemini_tag_analysis and not cost_confirmed:
+            estimate = estimate_cloud_cost(
+                (),
+                document_state,
+                provider="gemini",
+            )
+            raise CloudCostConfirmationRequiredError(estimate)
         resolved_query_embedding = query_embedding
         if resolved_query_embedding is None and embedding_profile is not None:
             resolved_query_embedding = await _embed_document_query(
