@@ -142,6 +142,19 @@ changing the Gemini embedding profile, or switching providers queues a reindex
 of the index for that provider/profile before normal semantic search resumes.
 Gemini readiness failure does not silently fall back to Ollama.
 
+### Gemini cost preflight
+
+Before Gemini embedding or tag-analysis calls begin, File Tagger estimates the
+cloud cost after extracting and chunking the local document. The dialog shows
+an expected USD cost, a minimum/maximum range, token counts, model IDs, and the
+pricing assumptions used. Processing remains paused until you explicitly approve
+it; canceling leaves the indexing job resumable and makes no Gemini calls.
+
+The estimate is a planning range, not a final invoice. Provider tokenization,
+output length, retries, account discounts, caching, and tax can change the
+bill. Ollama remains local and requires no cloud-cost confirmation. Interactive
+RAG chat is outside this file-index preflight and is handled separately.
+
 ## Per-user data
 
 Normal runtime data is stored outside the repository:

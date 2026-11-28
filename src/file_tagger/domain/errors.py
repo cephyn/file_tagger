@@ -1,3 +1,6 @@
+from typing import Any
+
+
 class FileTaggerError(Exception):
     """Base class for externally visible application failures."""
 
@@ -33,7 +36,7 @@ class GeminiAuthenticationError(FileTaggerError):
 class CloudCostConfirmationRequiredError(FileTaggerError):
     """Raised when a Gemini operation needs explicit local preflight approval."""
 
-    def __init__(self, estimate: object) -> None:
+    def __init__(self, estimate: Any) -> None:
         super().__init__(
             "Gemini cloud processing requires cost preflight confirmation."
         )

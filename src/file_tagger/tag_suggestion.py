@@ -401,14 +401,8 @@ class TagSuggester:
                 for decision in (*result.accepted, *result.review)
             }
         except CloudCostConfirmationRequiredError as exc:
-            dialog = CloudCostConfirmationDialog(exc.estimate, self)
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                self.analyze_file(
-                    force_refresh=force_refresh,
-                    cost_confirmed=True,
-                )
-            else:
-                self._update_progress("Cost confirmation cancelled", 0)
+            del exc
+            return {}
         except Exception as e:
             print(f"Error suggesting tags for {file_path}: {str(e)}")
             return {}
@@ -887,6 +881,15 @@ class TagSuggestionDialog(QDialog):
             )
             self.cache_label.setStyleSheet("color: green;")
             self._update_progress("Ready", 100)
+        except CloudCostConfirmationRequiredError as exc:
+            dialog = CloudCostConfirmationDialog(exc.estimate, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.analyze_file(
+                    force_refresh=force_refresh,
+                    cost_confirmed=True,
+                )
+            else:
+                self._update_progress("Cost confirmation cancelled", 0)
         except Exception as e:
             self._update_progress("Error", 0)
             QMessageBox.warning(self, "Error", f"Failed to analyze file: {str(e)}")
