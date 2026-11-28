@@ -7,6 +7,8 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QMessageBox
 
 from file_tagger.ui.indexing_status import IndexingStatus
+from file_tagger.cost_estimator import estimate_cloud_cost
+from file_tagger.indexing.chunker import DocumentChunk
 
 
 class CancellationService:
@@ -926,3 +928,64 @@ def test_indexing_menu_exposes_resume_inventory_and_safe_cleanup(qtbot) -> None:
     assert "Migration Inventory" in labels
     assert "Clean Legacy Search Data" in labels
     assert "Reindex All Files" in labels
+
+
+def test_indexing_status_emits_cost_confirmation_before_completion(qtbot) -> None:
+    estimate = estimate_cloud_cost(
+        [
+            DocumentChunk(
+                stable_id="chunk-1",
+                ordinal=0,
+                page_number=1,
+                text="x" * 400,
+                source_span=(0, 400),
+                content_hash="hash",
+            )
+        ],
+        document_state="z" * 400,
+        provider="gemini",
+    )
+
+    class Service:
+        cancel_requested = False
+        previous_revision_available = True
+
+        def queue(self, path: str) -> int:
+            del path
+            return 41
+
+        def cloud_cost_estimate(self, job_id: int):
+            assert job_id == 41
+            return estimate
+
+        def confirm_cloud_cost(self, job_id: int) -> bool:
+            assert job_id == 41
+            return True
+
+        def resume(self, job_id: int, *, cancellation_check=None):
+            del cancellation_check
+            return SimpleNamespace(
+                job_id=job_id,
+                status="awaiting_confirmation",
+                file_path="C:\\library\\guide.md",
+                revision=None,
+                total_count=1,
+                processed_count=0,
+                failed_count=0,
+                retry_count=0,
+                failure={
+                    "code": "cloud_cost_confirmation_required",
+                    "summary": "approval required",
+                },
+            )
+
+    status = IndexingStatus(Service())
+    qtbot.addWidget(status)
+
+    with qtbot.waitSignal(status.cost_confirmation_required, timeout=3000) as blocker:
+        status.start("C:\\library\\guide.md")
+
+    payload = blocker.args[0]
+    assert payload["job_id"] == 41
+    assert payload["estimate"].provider == "gemini"
+    assert "awaiting" in status.phase_label.text().lower()

@@ -1,0 +1,60 @@
+from PySide6.QtWidgets import QDialog
+
+from file_tagger.cost_estimator import estimate_cloud_cost
+from file_tagger.indexing.chunker import DocumentChunk
+from file_tagger.ui.cost_confirmation import CloudCostConfirmationDialog
+
+
+def _estimate():
+    chunk = DocumentChunk(
+        stable_id="chunk-1",
+        ordinal=0,
+        page_number=1,
+        text="x" * 400,
+        source_span=(0, 400),
+        content_hash="hash",
+    )
+    return estimate_cloud_cost(
+        [chunk],
+        document_state="z" * 400,
+        provider="gemini",
+    )
+
+
+def test_dialog_shows_cost_range_models_and_requires_explicit_accept(
+    qtbot,
+) -> None:
+    dialog = CloudCostConfirmationDialog(_estimate())
+    qtbot.addWidget(dialog)
+
+    text = "\n".join(
+        label.text()
+        for label in (
+            dialog.title_label,
+            dialog.cost_label,
+            dialog.range_label,
+            dialog.token_label,
+            dialog.models_label,
+            dialog.assumptions_label,
+        )
+    )
+    assert "gemini-embedding-2" in text
+    assert "gemini-4-hydrogen" in text
+    assert "gemini-decision-1" in text
+    assert "$" in text
+    assert "1" in text
+
+    dialog.reject()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+
+    dialog.start_button.click()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+
+
+def test_dialog_cancel_does_not_emit_accept(qtbot) -> None:
+    dialog = CloudCostConfirmationDialog(_estimate())
+    qtbot.addWidget(dialog)
+
+    dialog.cancel_button.click()
+
+    assert dialog.result() == QDialog.DialogCode.Rejected

@@ -48,6 +48,7 @@ from .password_management import PasswordManagementDialog
 from .tag_suggestion import TagSuggestionDialog
 from .ui.content_search import ContentSearchWorker
 from .ui.contextual_search import ContextualSearchDialog
+from .ui.cost_confirmation import CloudCostConfirmationDialog
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
@@ -414,6 +415,32 @@ class FileTagManager(QMainWindow):
         if status_label is not None:
             status_label.setText(message)
 
+    def _handle_cloud_cost_confirmation(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        job_id = payload.get("job_id")
+        estimate = payload.get("estimate")
+        if not isinstance(job_id, int) or estimate is None:
+            return
+        dialog = CloudCostConfirmationDialog(estimate, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self._set_modern_index_status(
+                "Gemini processing is cancelled; the indexing job remains resumable."
+            )
+            return
+        indexing_status = getattr(self, "indexing_status", None)
+        confirm_method = (
+            getattr(indexing_status, "confirm_cloud_cost", None)
+            if indexing_status is not None
+            else None
+        )
+        if not callable(confirm_method) or not confirm_method(job_id):
+            QMessageBox.warning(
+                self,
+                "Cost Confirmation",
+                "The Gemini cost confirmation could not be applied; no cloud calls were made.",
+            )
+
     def _index_modern_file(self, file_path: str) -> bool:
         indexing_status = getattr(self, "indexing_status", None)
         if indexing_status is None:
@@ -618,6 +645,9 @@ class FileTagManager(QMainWindow):
             self.indexing_status = IndexingStatus(runtime, self)
             self.indexing_status.status_changed.connect(
                 lambda message, _value: self._set_modern_index_status(message)
+            )
+            self.indexing_status.cost_confirmation_required.connect(
+                self._handle_cloud_cost_confirmation
             )
             self.indexing_status.setVisible(runtime is not None)
             main_layout.addWidget(self.indexing_status)

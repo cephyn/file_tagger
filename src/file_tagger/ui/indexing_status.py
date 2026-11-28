@@ -69,6 +69,7 @@ class IndexingStatus(QWidget):
     """Non-blocking progress controller for resumable modern indexing."""
 
     status_changed = Signal(str, int)
+    cost_confirmation_required = Signal(object)
     finished = Signal(object)
 
     def __init__(self, service: Any, parent: QWidget | None = None) -> None:
@@ -361,8 +362,38 @@ class IndexingStatus(QWidget):
         self._result_handled = True
         self._last_result = result
         self.cancel_button.setEnabled(False)
-        self.finished.emit(result)
         status = str(getattr(result, "status", "completed"))
+        if status == "awaiting_confirmation":
+            active_service = self._active_service
+            estimate_method = getattr(active_service, "cloud_cost_estimate", None)
+            job_id = getattr(result, "job_id", self._job_id)
+            estimate = (
+                estimate_method(job_id)
+                if callable(estimate_method) and job_id is not None
+                else None
+            )
+            if estimate is None:
+                self._set_progress(
+                    "Failed (resumable)",
+                    self.progress_bar.value(),
+                    "The Gemini cost estimate is unavailable; no cloud calls were made.",
+                )
+                self.resume_button.setEnabled(job_id is not None)
+                return
+            self._set_progress(
+                "Awaiting cost confirmation",
+                self.progress_bar.value(),
+                "Gemini processing is paused until the local cost estimate is approved.",
+            )
+            self.resume_button.setEnabled(False)
+            self.cost_confirmation_required.emit(
+                {
+                    "job_id": job_id,
+                    "estimate": estimate,
+                }
+            )
+            return
+        self.finished.emit(result)
         self._completed = status == "completed"
         if status == "completed":
             self._set_progress(
@@ -373,6 +404,28 @@ class IndexingStatus(QWidget):
             self.resume_button.setEnabled(False)
             return
         self._terminal_state(result)
+
+    def confirm_cloud_cost(self, job_id: int) -> bool:
+        confirm_method = getattr(
+            self._active_service,
+            "confirm_cloud_cost",
+            None,
+        )
+        if not callable(confirm_method) or not confirm_method(job_id):
+            self._set_progress(
+                "Failed (resumable)",
+                self.progress_bar.value(),
+                "The cost confirmation is stale or unavailable; no cloud calls were made.",
+            )
+            self.resume_button.setEnabled(job_id is not None)
+            return False
+        self._set_progress(
+            "Confirmed",
+            self.progress_bar.value(),
+            "Gemini cost confirmation accepted; resuming indexing.",
+        )
+        self._run_job(job_id)
+        return True
 
     def _terminal_state(self, result: Any) -> None:
         self.cancel_button.setEnabled(False)
