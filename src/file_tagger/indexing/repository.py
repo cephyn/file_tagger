@@ -63,6 +63,9 @@ class JobCheckpoint:
     source_size: int
     source_mtime_ns: int
     source_hash: str
+    cloud_confirmed: bool = False
+    confirmed_model_digest: str | None = None
+    confirmed_index_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,9 @@ class IndexingRepository:
         source_mtime_ns: int | None = None,
         source_hash: str | None = None,
         source_ordinal: int | None = None,
+        cloud_confirmed: bool = False,
+        confirmed_model_digest: str | None = None,
+        confirmed_index_version: str | None = None,
     ) -> JobState:
         with self._session_factory.begin() as session:
             job = self._owned_job(session, job_id, lease_token)
@@ -245,6 +251,9 @@ class IndexingRepository:
                     "source_size": source_size,
                     "source_mtime_ns": source_mtime_ns,
                     "source_hash": source_hash,
+                    "cloud_confirmed": bool(cloud_confirmed),
+                    "confirmed_model_digest": confirmed_model_digest,
+                    "confirmed_index_version": confirmed_index_version,
                 }
                 job.checkpoint = {
                     **checkpoint_data,
@@ -387,6 +396,29 @@ class IndexingRepository:
                     source_size=int(checkpoint_data["source_size"]),
                     source_mtime_ns=int(checkpoint_data["source_mtime_ns"]),
                     source_hash=str(checkpoint_data["source_hash"]),
+                    cloud_confirmed=(
+                        bool(checkpoint_data.get("cloud_confirmed", False))
+                        and checkpoint_data.get("confirmed_model_digest")
+                        == checkpoint_data["model_digest"]
+                        and checkpoint_data.get("confirmed_index_version")
+                        == checkpoint_data["index_version"]
+                    ),
+                    confirmed_model_digest=(
+                        str(checkpoint_data["confirmed_model_digest"])
+                        if isinstance(
+                            checkpoint_data.get("confirmed_model_digest"),
+                            str,
+                        )
+                        else None
+                    ),
+                    confirmed_index_version=(
+                        str(checkpoint_data["confirmed_index_version"])
+                        if isinstance(
+                            checkpoint_data.get("confirmed_index_version"),
+                            str,
+                        )
+                        else None
+                    ),
                 )
             except (KeyError, TypeError, ValueError):
                 return None
@@ -471,6 +503,61 @@ class IndexingRepository:
             job.completed_at = None
             session.flush()
             return self._state(session, job)
+
+    def pause_for_cloud_confirmation(
+        self,
+        job_id: int,
+        *,
+        lease_token: str,
+    ) -> JobState:
+        with self._session_factory.begin() as session:
+            job = self._owned_job(session, job_id, lease_token)
+            job.status = "queued"
+            job.lease_token = None
+            job.lease_expires_at = None
+            job.failure = {
+                "code": "cloud_cost_confirmation_required",
+                "summary": (
+                    "Gemini processing is paused until the local cost estimate "
+                    "is approved."
+                ),
+            }
+            job.completed_at = None
+            session.flush()
+            return self._state(session, job)
+
+    def confirm_cloud_cost(
+        self,
+        job_id: int,
+        *,
+        lease_token: str,
+        model_digest: str,
+        index_version: str,
+    ) -> bool:
+        with self._session_factory.begin() as session:
+            job = self._owned_job(session, job_id, lease_token)
+            if not isinstance(job.checkpoint, dict):
+                return False
+            checkpoint_data = dict(job.checkpoint)
+            if (
+                checkpoint_data.get("model_digest") != model_digest
+                or checkpoint_data.get("index_version") != index_version
+            ):
+                return False
+            checkpoint_data["cloud_confirmed"] = True
+            checkpoint_data["confirmed_model_digest"] = model_digest
+            checkpoint_data["confirmed_index_version"] = index_version
+            checkpoint_data["checksum"] = self._checkpoint_checksum(
+                {key: value for key, value in checkpoint_data.items() if key != "checksum"}
+            )
+            job.checkpoint = checkpoint_data
+            job.status = "queued"
+            job.lease_token = None
+            job.lease_expires_at = None
+            job.failure = None
+            job.completed_at = None
+            session.flush()
+            return True
 
     def fail(
         self,

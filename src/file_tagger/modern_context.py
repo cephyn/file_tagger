@@ -662,6 +662,7 @@ class ModernRuntime:
                     embedding_gateway=embedding_gateway,
                     embedding_profile=embedding_profile,
                     recover_on_startup=False,
+                    cloud_provider=provider,
                 )
             candidate_gateway: Any | None = None
             decision_gateway: Any | None = None

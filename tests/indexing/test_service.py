@@ -1279,3 +1279,45 @@ def test_successful_revision_replaces_fts_and_vector_rows_together(
         assert session.scalar(
             text("SELECT count(*) FROM chunk_embeddings_256")
         ) == 1
+
+
+def test_gemini_preflight_stops_before_embedding_until_confirmed(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "gemini-preflight.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    gateway = CountingGateway(texts=[])
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="sha256:gemini",
+        context_length=2_048,
+        dimensions=768,
+    )
+    service = IndexingService(
+        repository,
+        extractor=MutableExtractor(
+            extraction(source, marker="cloud document", file_hash="unused")
+        ),
+        embedding_gateway=gateway,
+        embedding_profile=profile,
+        cloud_provider="gemini",
+    )
+
+    preflight = service.reindex(source)
+
+    assert preflight.status == "awaiting_confirmation"
+    assert gateway.texts == []
+    estimate = service.cloud_cost_estimate(preflight.job_id)
+    assert estimate is not None
+    assert estimate.provider == "gemini"
+    assert estimate.requires_confirmation is True
+
+    assert service.confirm_cloud_cost(preflight.job_id) is True
+    completed = service.resume(preflight.job_id)
+
+    assert completed.status == "completed"
+    assert gateway.texts

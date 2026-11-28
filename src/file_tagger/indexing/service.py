@@ -7,6 +7,10 @@ import inspect
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+from ..cost_estimator import (
+    CloudCostEstimate,
+    estimate_cloud_cost,
+)
 from ..domain.contracts import ModelProfile
 from ..domain.errors import (
     EmbeddingContextRejectedError,
@@ -67,6 +71,7 @@ class IndexingService:
         index_version: str | None = None,
         chunker: Callable[..., Sequence[DocumentChunk]] = chunk_document,
         recover_on_startup: bool = True,
+        cloud_provider: str = "ollama",
     ) -> None:
         selected_profile = embedding_profile or profile
         if selected_profile is None:
@@ -75,11 +80,14 @@ class IndexingService:
             raise ValueError("An embedding gateway or embedder is required.")
         if selected_profile.dimensions not in {256, 512, 768}:
             raise ValueError("The embedding profile must use 256, 512, or 768 dimensions.")
+        if cloud_provider not in ("ollama", "gemini"):
+            raise ValueError("Cloud provider must be 'ollama' or 'gemini'.")
         self._repository = repository
         self._extractor = extractor
         self._embedding_gateway = embedding_gateway
         self._embedder = embedder
         self._profile = selected_profile
+        self._cloud_provider = cloud_provider
         self._extraction_version = extraction_version
         selected_index_version = index_version or selected_profile.default_index_version
         if selected_index_version is None:
@@ -98,6 +106,49 @@ class IndexingService:
 
     def queue_many(self, file_paths: Iterable[str | Path]) -> tuple[int, ...]:
         return self._repository.queue_many(file_paths)
+
+    def cloud_cost_estimate(self, job_id: int) -> CloudCostEstimate | None:
+        if self._cloud_provider != "gemini":
+            return None
+        checkpoint = self._repository.load_checkpoint(job_id)
+        if checkpoint is None:
+            return None
+        document_state = checkpoint.extracted.full_markdown
+        if not document_state:
+            document_state = "\n\n".join(
+                page.markdown
+                for page in checkpoint.extracted.pages
+                if page.markdown
+            )
+        if not document_state:
+            return None
+        return estimate_cloud_cost(
+            checkpoint.chunks,
+            document_state,
+            provider="gemini",
+        )
+
+    def confirm_cloud_cost(self, job_id: int) -> bool:
+        try:
+            state = self._repository.begin(job_id)
+        except IndexTransactionError:
+            return False
+        lease_token = state.lease_token
+        if lease_token is None:
+            return False
+        confirmed = self._repository.confirm_cloud_cost(
+            job_id,
+            lease_token=lease_token,
+            model_digest=self._profile.digest,
+            index_version=self._index_version,
+        )
+        if confirmed:
+            return True
+        try:
+            self._repository.pause(job_id, lease_token=lease_token)
+        except IndexTransactionError:
+            pass
+        return False
 
     def reindex(
         self,
@@ -160,6 +211,10 @@ class IndexingService:
                 source_mtime_ns = checkpoint.source_mtime_ns
                 source_hash = checkpoint.source_hash
                 first_unprocessed = checkpoint.processed_count
+                needs_confirmation = (
+                    self._cloud_provider == "gemini"
+                    and not checkpoint.cloud_confirmed
+                )
             else:
                 source_signature = self._with_lease_heartbeat(
                     job_id,
@@ -217,6 +272,31 @@ class IndexingService:
                     source_size=source_size,
                     source_mtime_ns=source_mtime_ns,
                     source_hash=source_hash,
+                )
+                needs_confirmation = self._cloud_provider == "gemini"
+
+            if needs_confirmation:
+                paused = self._repository.pause_for_cloud_confirmation(
+                    job_id,
+                    lease_token=lease_token,
+                )
+                del paused
+                return IndexingResult(
+                    job_id=job_id,
+                    status="awaiting_confirmation",
+                    file_path=state.file_path,
+                    revision=state.revision,
+                    total_count=total_count,
+                    processed_count=0,
+                    failed_count=0,
+                    retry_count=state.retry_count,
+                    failure={
+                        "code": "cloud_cost_confirmation_required",
+                        "summary": (
+                            "Gemini processing is paused until the local cost "
+                            "estimate is approved."
+                        ),
+                    },
                 )
 
             for processed_count, chunk in enumerate(
