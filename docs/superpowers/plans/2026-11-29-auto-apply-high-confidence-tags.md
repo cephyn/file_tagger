@@ -449,4 +449,3 @@ Review for:
 git add src/file_tagger/cost_estimator.py src/file_tagger/tagging/directory_scan.py src/file_tagger/tag_suggestion.py src/file_tagger/ui/directory_scan.py src/file_tagger/file_tag_manager.py tests/test_cost_estimator.py tests/tagging/test_directory_scan.py tests/test_modern_context.py tests/test_directory_scanning.py tests/ui/test_cost_confirmation.py tests/ui/test_modern_tag_ui.py README.md docs/superpowers/specs/2026-11-28-cloud-cost-estimation-design.md
 git commit -m "feat: auto-apply high-confidence directory tags"
 ```
-
