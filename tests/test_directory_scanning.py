@@ -23,6 +23,126 @@ from file_tagger.tagging.directory_scan import (
 )
 
 
+def test_iter_visible_files_top_level_only_excludes_nested_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "root.txt").write_text("root", encoding="utf-8")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "child.txt").write_text("child", encoding="utf-8")
+
+    assert list(iter_visible_files(tmp_path, recursive=False)) == [
+        str(tmp_path / "root.txt")
+    ]
+
+
+def test_iter_visible_files_recursive_defaults_to_true(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "root.txt").write_text("root", encoding="utf-8")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "child.txt").write_text("child", encoding="utf-8")
+
+    assert set(iter_visible_files(tmp_path)) == {
+        str(tmp_path / "root.txt"),
+        str(tmp_path / "nested" / "child.txt"),
+    }
+
+
+def test_iter_visible_files_top_level_only_skips_hidden_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    visible = tmp_path / "visible.txt"
+    visible.write_text("visible", encoding="utf-8")
+    (tmp_path / ".hidden.txt").write_text("hidden", encoding="utf-8")
+    hidden_directory = tmp_path / ".hidden"
+    hidden_directory.mkdir()
+    (hidden_directory / "child.txt").write_text("hidden", encoding="utf-8")
+    (tmp_path / "windows-hidden.txt").write_text(
+        "hidden",
+        encoding="utf-8",
+    )
+    windows_hidden_directory = tmp_path / "windows-hidden"
+    windows_hidden_directory.mkdir()
+    (windows_hidden_directory / "child.txt").write_text(
+        "hidden",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("file_tagger.utils.os.name", "nt")
+    monkeypatch.setattr(
+        "file_tagger.utils.os.stat",
+        lambda path: SimpleNamespace(
+            st_file_attributes=(
+                0x2
+                if Path(path).name
+                in {"windows-hidden.txt", "windows-hidden"}
+                else 0
+            )
+        ),
+    )
+
+    assert list(iter_visible_files(tmp_path, recursive=False)) == [str(visible)]
+
+
+def test_iter_visible_files_top_level_only_skips_symlinks(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "target.txt"
+    target.write_text("target", encoding="utf-8")
+    file_link = tmp_path / "file-link.txt"
+    directory_target = tmp_path / "directory-target"
+    directory_target.mkdir()
+    (directory_target / "inside.txt").write_text("inside", encoding="utf-8")
+    directory_link = tmp_path / "directory-link"
+
+    try:
+        file_link.symlink_to(target)
+        directory_link.symlink_to(directory_target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links require platform privileges")
+
+    assert list(iter_visible_files(tmp_path, recursive=False)) == [str(target)]
+
+
+def test_iter_visible_files_top_level_only_skips_junction_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    visible = tmp_path / "visible.txt"
+    visible.write_text("visible", encoding="utf-8")
+    junction_file = tmp_path / "junction-file.txt"
+    junction_file.write_text("junction", encoding="utf-8")
+    junction_directory = tmp_path / "junction-directory"
+    junction_directory.mkdir()
+    (junction_directory / "inside.txt").write_text("inside", encoding="utf-8")
+    monkeypatch.setattr(
+        "file_tagger.utils.os.path.isjunction",
+        lambda path: Path(path).name in {
+            "junction-file.txt",
+            "junction-directory",
+        },
+        raising=False,
+    )
+
+    assert list(iter_visible_files(tmp_path, recursive=False)) == [str(visible)]
+
+
+def test_iter_visible_files_top_level_only_cancellation_before_yield(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "root.txt").write_text("root", encoding="utf-8")
+
+    assert list(
+        iter_visible_files(
+            tmp_path,
+            recursive=False,
+            should_stop=lambda: True,
+        )
+    ) == []
+
+
 def test_iter_visible_files_includes_root_and_nested_files(tmp_path: Path) -> None:
     (tmp_path / "root.txt").write_text("root", encoding="utf-8")
     nested = tmp_path / "nested"

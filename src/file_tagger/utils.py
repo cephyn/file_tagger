@@ -38,12 +38,30 @@ def _is_link_or_junction(path: str | os.PathLike[str]) -> bool:
 def iter_visible_files(
     directory: str | os.PathLike[str],
     *,
+    recursive: bool = True,
     should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[str]:
     root = os.fspath(directory)
     if should_stop is not None and should_stop():
         return
     if is_hidden_path(root) or _is_link_or_junction(root):
+        return
+
+    if not recursive:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if should_stop is not None and should_stop():
+                    return
+
+                file_path = entry.path
+                if (
+                    _is_link_or_junction(file_path)
+                    or not entry.is_file(follow_symlinks=False)
+                    or not os.path.isfile(file_path)
+                    or is_hidden_path(file_path)
+                ):
+                    continue
+                yield file_path
         return
 
     def raise_walk_error(error: OSError) -> None:
