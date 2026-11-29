@@ -1,4 +1,9 @@
-from file_tagger.cost_estimator import estimate_cloud_cost
+from decimal import Decimal
+
+from file_tagger.cost_estimator import (
+    estimate_cloud_cost,
+    estimate_tag_analysis_cost,
+)
 from file_tagger.indexing.chunker import DocumentChunk
 
 
@@ -54,3 +59,25 @@ def test_unknown_provider_is_rejected() -> None:
         assert "Provider" in str(exc)
     else:
         raise AssertionError("Unknown providers must be rejected")
+
+
+def test_tag_analysis_estimate_sums_every_gemini_file() -> None:
+    estimate = estimate_tag_analysis_cost(
+        ("a" * 400, "b" * 800),
+        provider="gemini",
+    )
+
+    assert estimate.chunk_count == 0
+    assert estimate.candidate_input_tokens == 332
+    assert estimate.decision_input_tokens == 364
+    assert estimate.expected_output_tokens == 1024
+
+
+def test_tag_analysis_estimate_is_free_for_ollama() -> None:
+    estimate = estimate_tag_analysis_cost(
+        ("first", "second"),
+        provider="ollama",
+    )
+
+    assert estimate.estimated_usd_expected == Decimal("0")
+    assert estimate.requires_confirmation is False

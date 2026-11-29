@@ -244,3 +244,107 @@ def estimate_cloud_cost(
         assumptions=assumptions,
         breakdown=breakdown,
     )
+
+
+def estimate_tag_analysis_cost(
+    document_states: Sequence[str],
+    provider: str,
+    *,
+    pricing: CloudPricingTable | None = None,
+) -> CloudCostEstimate:
+    if provider not in ("ollama", "gemini"):
+        raise ValueError("Provider must be 'ollama' or 'gemini'.")
+    if any(not isinstance(document_state, str) for document_state in document_states):
+        raise ValueError("Document states must be strings.")
+
+    if provider == "ollama":
+        return CloudCostEstimate(
+            provider="ollama",
+            model_ids=(),
+            embedding_tokens=0,
+            candidate_input_tokens=0,
+            decision_input_tokens=0,
+            expected_output_tokens=0,
+            chunk_count=0,
+            estimated_usd_minimum=Decimal("0"),
+            estimated_usd_expected=Decimal("0"),
+            estimated_usd_maximum=Decimal("0"),
+            pricing_version="local-free",
+            requires_confirmation=False,
+            assumptions=("Ollama is local and is not billed through a cloud provider.",),
+            breakdown=(),
+        )
+
+    selected_pricing = pricing or CloudPricingTable.for_gemini()
+    candidate_input_tokens = sum(
+        estimate_token_count(document_state) + 16
+        for document_state in document_states
+    )
+    decision_input_tokens = sum(
+        estimate_token_count(document_state) + 32
+        for document_state in document_states
+    )
+    expected_output_tokens = len(document_states) * 512
+
+    candidate_usd = (
+        Decimal(candidate_input_tokens) / MILLION
+        * selected_pricing.generation_input_usd_per_million
+    )
+    decision_usd = (
+        Decimal(decision_input_tokens) / MILLION
+        * selected_pricing.decision_input_usd_per_million
+    )
+    output_usd = (
+        Decimal(expected_output_tokens) / MILLION
+        * selected_pricing.generation_output_usd_per_million
+    )
+    expected = _rounded_usd(candidate_usd + decision_usd + output_usd)
+    minimum = _rounded_usd(expected * selected_pricing.minimum_multiplier)
+    maximum = _rounded_usd(expected * selected_pricing.maximum_multiplier)
+
+    breakdown = (
+        CostBreakdown(
+            role="candidate",
+            model=GEMINI_GENERATION_MODEL,
+            input_tokens=candidate_input_tokens,
+            output_tokens=0,
+            usd=_rounded_usd(candidate_usd),
+        ),
+        CostBreakdown(
+            role="decision",
+            model=GEMINI_DECISION_MODEL,
+            input_tokens=decision_input_tokens,
+            output_tokens=0,
+            usd=_rounded_usd(decision_usd),
+        ),
+        CostBreakdown(
+            role="output",
+            model=GEMINI_GENERATION_MODEL,
+            input_tokens=0,
+            output_tokens=expected_output_tokens,
+            usd=_rounded_usd(output_usd),
+        ),
+    )
+    assumptions = (
+        "Token counts use 1 token per 4 characters.",
+        "The estimate includes one candidate pass and one decision pass per file.",
+        "The estimate includes 16 candidate instructions and 32 decision instructions per file.",
+        "The output reserve is 512 tokens per file.",
+        "Provider tokenization, retries, free tier, caching, tax, and actual output length may change the bill.",
+    )
+    return CloudCostEstimate(
+        provider="gemini",
+        model_ids=(GEMINI_GENERATION_MODEL, GEMINI_DECISION_MODEL),
+        embedding_tokens=0,
+        candidate_input_tokens=candidate_input_tokens,
+        decision_input_tokens=decision_input_tokens,
+        expected_output_tokens=expected_output_tokens,
+        chunk_count=0,
+        estimated_usd_minimum=minimum,
+        estimated_usd_expected=expected,
+        estimated_usd_maximum=maximum,
+        pricing_version="gemini-config-v1",
+        requires_confirmation=True,
+        assumptions=assumptions,
+        breakdown=breakdown,
+    )

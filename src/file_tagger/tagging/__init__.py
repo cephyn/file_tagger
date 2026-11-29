@@ -18,6 +18,13 @@ from .decision_service import (
     decide_tags,
     decide_tags_async,
 )
+from .directory_scan import (
+    AUTO_APPLY_CONFIDENCE_THRESHOLD,
+    DirectoryScanFile,
+    DirectoryScanPreflight,
+    DirectoryScanResult,
+    partition_directory_decisions,
+)
 
 __all__ = (
     "CachedTagRecommendations",
@@ -28,8 +35,13 @@ __all__ = (
     "InMemoryTagRecommendationCache",
     "StoredTagRecommendations",
     "TagDecisionResult",
+    "AUTO_APPLY_CONFIDENCE_THRESHOLD",
+    "DirectoryScanFile",
+    "DirectoryScanPreflight",
+    "DirectoryScanResult",
     "decide_tags",
     "decide_tags_async",
     "recommend_tags",
     "recommend_tags_async",
+    "partition_directory_decisions",
 )
