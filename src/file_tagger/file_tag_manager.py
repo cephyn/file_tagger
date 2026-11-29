@@ -2286,13 +2286,18 @@ class FileTagManager(QMainWindow):
         auto_apply, manual_review = partition_directory_decisions(result)
         changed_paths: list[str] = []
         auto_applied_tags: set[str] = set()
+        eligible_count = len(result.file_decisions)
 
         for file_path, decisions in auto_apply.items():
             tag_names = tuple(decision.tag for decision in decisions)
             changed = self.apply_tags_to_file(file_path, tag_names)
             if changed:
                 changed_paths.append(file_path)
-                auto_applied_tags.update(tag_names)
+                auto_applied_tags.update(
+                    normalized
+                    for tag_name in tag_names
+                    if (normalized := normalize_tag_key(tag_name)) is not None
+                )
 
         if changed_paths:
             file_entries = [
@@ -2317,7 +2322,8 @@ class FileTagManager(QMainWindow):
                 self,
                 "Directory Tags Applied",
                 (
-                    f"Auto-applied {len(auto_applied_tags)} tag(s) to "
+                    f"Scanned {eligible_count} eligible file(s). "
+                    f"Auto-applied {len(auto_applied_tags)} normalized tag(s) to "
                     f"{len(changed_paths)} file(s).\n"
                     f"{len(remaining)} file(s) remain for manual review."
                 ),

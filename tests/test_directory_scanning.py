@@ -568,6 +568,7 @@ def test_apply_directory_scan_result_auto_applies_only_accepted_090(
         file_decisions={
             "file.txt": (
                 TagDecision(tag="tax", decision="accept", confidence=0.90),
+                TagDecision(tag="ＴＡＸ", decision="accept", confidence=0.91),
                 TagDecision(tag="finance", decision="accept", confidence=0.89),
                 TagDecision(tag="receipt", decision="review", confidence=0.99),
             )
@@ -578,6 +579,7 @@ def test_apply_directory_scan_result_auto_applies_only_accepted_090(
     commits = []
     indexed = []
     remaining = []
+    summaries = []
 
     monkeypatch.setattr(
         manager,
@@ -603,14 +605,19 @@ def test_apply_directory_scan_result_auto_applies_only_accepted_090(
     monkeypatch.setattr(
         QMessageBox,
         "information",
-        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: summaries.append(args[2]) if len(args) >= 3 else None,
     )
 
     manager.apply_directory_scan_result(result, "directory")
 
-    assert applied == [("file.txt", ("tax",))]
+    assert applied == [("file.txt", ("tax", "ＴＡＸ"))]
     assert len(commits) == 1
     assert indexed == [("file.txt",)]
+    assert any(
+        "Scanned 1 eligible file(s)" in summary
+        and "1 normalized tag(s)" in summary
+        for summary in summaries
+    )
     assert remaining == [
         (
             {

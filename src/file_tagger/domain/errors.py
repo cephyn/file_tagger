@@ -53,6 +53,26 @@ class DirectoryScanSourceChangedError(FileTaggerError):
         self.file_path = file_path
 
 
+class DirectoryScanCancelledError(FileTaggerError):
+    """Raised when directory preflight or analysis is cancelled."""
+
+
+class DirectoryScanProviderChangedError(FileTaggerError):
+    """Raised when the active provider changes after directory preflight."""
+
+    def __init__(
+        self,
+        preflight_provider: str,
+        active_provider: str,
+    ) -> None:
+        super().__init__(
+            "The active AI provider changed after directory preflight "
+            f"({preflight_provider} -> {active_provider})."
+        )
+        self.preflight_provider = preflight_provider
+        self.active_provider = active_provider
+
+
 class ModelMissingError(FileTaggerError):
     """Raised when a required Ollama model is not installed."""
 

@@ -10,7 +10,7 @@ from hashlib import sha256
 import mimetypes
 import os
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol
 from pathlib import Path
 
@@ -34,6 +34,8 @@ from .extraction.docling_adapter import extract_document
 from .domain.errors import (
     CloudCostConfirmationRequiredError,
     DirectoryScanSourceChangedError,
+    DirectoryScanCancelledError,
+    DirectoryScanProviderChangedError,
     GeminiUnavailableError,
 )
 from .cost_estimator import estimate_tag_analysis_cost
@@ -205,11 +207,22 @@ class TagSuggester:
         *,
         force_refresh: bool = False,
         cost_confirmed: bool = False,
+        document_state_override: str | None = None,
+        file_hash_override: str | None = None,
     ) -> CachedTagRecommendations:
         """Return typed recommendations without applying any tags."""
-        document_state = _document_state(file_path)
         canonical_path = os.path.abspath(os.path.normpath(file_path))
-        file_hash = _file_hash(file_path)
+        if file_hash_override is not None:
+            if _file_hash(file_path) != file_hash_override:
+                raise DirectoryScanSourceChangedError(canonical_path)
+            file_hash = file_hash_override
+        else:
+            file_hash = _file_hash(file_path)
+        document_state = (
+            document_state_override
+            if document_state_override is not None
+            else _document_state(file_path)
+        )
         if self._candidate_service is not None:
             recommend_kwargs: dict[str, Any] = {
                 "file_hash": file_hash,
@@ -387,6 +400,8 @@ class TagSuggester:
     def prepare_directory_scan(
         self,
         file_paths: Sequence[str],
+        *,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> DirectoryScanPreflight:
         runtime_provider = _runtime_provider(self.modern_runtime)
         provider: Literal["ollama", "gemini"]
@@ -409,6 +424,8 @@ class TagSuggester:
 
         scan_files: list[DirectoryScanFile] = []
         for file_path in file_paths:
+            if cancellation_check is not None and cancellation_check():
+                raise DirectoryScanCancelledError()
             canonical_path = _canonical_path(file_path)
             stat = os.stat(canonical_path)
             document_state = _document_state(canonical_path)
@@ -438,9 +455,33 @@ class TagSuggester:
         *,
         force_refresh: bool = False,
         cost_confirmed: bool = False,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> DirectoryScanResult:
+        if cancellation_check is not None and cancellation_check():
+            raise DirectoryScanCancelledError()
+
+        active_provider = _runtime_provider(self.modern_runtime)
+        if active_provider is None:
+            get_provider = getattr(self.config, "get_ai_provider", None)
+            if callable(get_provider):
+                try:
+                    configured_provider = get_provider()
+                except Exception:
+                    configured_provider = None
+                if configured_provider in ("ollama", "gemini"):
+                    active_provider = configured_provider
+        if active_provider not in ("ollama", "gemini"):
+            active_provider = "ollama"
+        if active_provider != preflight.provider:
+            raise DirectoryScanProviderChangedError(
+                preflight.provider,
+                active_provider,
+            )
+
         file_decisions: dict[str, tuple[TagDecision, ...]] = {}
         for scan_file in preflight.files:
+            if cancellation_check is not None and cancellation_check():
+                raise DirectoryScanCancelledError()
             try:
                 stat = os.stat(scan_file.path)
             except OSError as exc:
@@ -457,6 +498,8 @@ class TagSuggester:
                     scan_file.path,
                     force_refresh=force_refresh,
                     cost_confirmed=cost_confirmed,
+                    document_state_override=scan_file.document_state,
+                    file_hash_override=scan_file.file_hash,
                 )
             except CloudCostConfirmationRequiredError:
                 if preflight.provider == "gemini" and not cost_confirmed:

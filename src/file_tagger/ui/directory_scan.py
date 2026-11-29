@@ -65,6 +65,7 @@ class DirectoryScanWorker(QThread):
                 result = tag_suggester.recommend_preflight_tags(
                     self.preflight,
                     cost_confirmed=self.cost_confirmed,
+                    cancellation_check=lambda: self.stop_requested,
                 )
                 if self.stop_requested:
                     return
@@ -125,17 +126,23 @@ class DirectoryScanWorker(QThread):
                 )
                 return
 
-            preflight = tag_suggester.prepare_directory_scan(eligible_files)
+            preflight = tag_suggester.prepare_directory_scan(
+                eligible_files,
+                cancellation_check=lambda: self.stop_requested,
+            )
             if (
                 preflight.provider == "gemini"
                 and preflight.estimate.requires_confirmation
             ):
+                if self.stop_requested:
+                    return
                 self.preflight_ready.emit(preflight)
                 return
 
             result = tag_suggester.recommend_preflight_tags(
                 preflight,
                 cost_confirmed=True,
+                cancellation_check=lambda: self.stop_requested,
             )
             if self.stop_requested:
                 return

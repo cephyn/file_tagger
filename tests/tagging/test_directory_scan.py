@@ -6,6 +6,8 @@ from file_tagger.cost_estimator import estimate_cloud_cost
 from file_tagger.domain.contracts import TagDecision
 from file_tagger.domain.errors import (
     CloudCostConfirmationRequiredError,
+    DirectoryScanCancelledError,
+    DirectoryScanProviderChangedError,
     DirectoryScanSourceChangedError,
 )
 from file_tagger.tag_suggestion import TagSuggester
@@ -173,6 +175,98 @@ def test_directory_preflight_rejects_changed_source_before_analysis(tmp_path) ->
     )
     preflight = suggester.prepare_directory_scan((str(source),))
     source.write_text("source document changed", encoding="utf-8")
+
+    with pytest.raises(DirectoryScanSourceChangedError):
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=True,
+        )
+
+    assert candidate_service.calls == []
+
+
+def test_directory_preflight_rejects_provider_change(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    runtime = SimpleNamespace(active_provider="gemini")
+    candidate_service = FakeCandidateService(cache_hit=True)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=runtime,
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+    runtime.active_provider = "ollama"
+
+    with pytest.raises(DirectoryScanProviderChangedError):
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=True,
+        )
+
+    assert candidate_service.calls == []
+
+
+def test_directory_preflight_honors_cancellation(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    cancelled = {"value": False}
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="ollama"),
+    )
+    preflight = suggester.prepare_directory_scan(
+        (str(source),),
+        cancellation_check=lambda: cancelled["value"],
+    )
+    cancelled["value"] = True
+
+    with pytest.raises(DirectoryScanCancelledError):
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=True,
+            cancellation_check=lambda: cancelled["value"],
+        )
+
+
+def test_directory_preflight_rechecks_source_before_candidate_call(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=True)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+    original_recommend = suggester.recommend_tags_for_file
+
+    def mutate_then_recommend(
+        file_path: str,
+        *,
+        force_refresh: bool = False,
+        cost_confirmed: bool = False,
+        document_state_override: str | None = None,
+        file_hash_override: str | None = None,
+    ) -> CachedTagRecommendations:
+        del force_refresh
+        source.write_text("source document changed", encoding="utf-8")
+        return original_recommend(
+            file_path,
+            force_refresh=False,
+            cost_confirmed=cost_confirmed,
+            document_state_override=document_state_override,
+            file_hash_override=file_hash_override,
+        )
+
+    monkeypatch.setattr(
+        suggester,
+        "recommend_tags_for_file",
+        mutate_then_recommend,
+    )
 
     with pytest.raises(DirectoryScanSourceChangedError):
         suggester.recommend_preflight_tags(
