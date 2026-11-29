@@ -498,7 +498,9 @@ def test_tag_suggestion_dialog_splits_typed_existing_and_new_decisions(
         file_path: str,
         *,
         force_refresh: bool = False,
+        cost_confirmed: bool = False,
     ) -> CachedTagRecommendations:
+        del cost_confirmed
         calls.append(force_refresh)
         return CachedTagRecommendations(
             file_path=file_path,
