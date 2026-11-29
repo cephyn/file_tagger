@@ -16,7 +16,11 @@ from file_tagger.persistence.models import File, Tag
 from file_tagger.tag_suggestion import TagSuggester
 from file_tagger.utils import is_hidden_path, iter_visible_files
 from file_tagger.cost_estimator import estimate_tag_analysis_cost
-from file_tagger.tagging.directory_scan import DirectoryScanPreflight
+from file_tagger.domain.contracts import TagDecision
+from file_tagger.tagging.directory_scan import (
+    DirectoryScanPreflight,
+    DirectoryScanResult,
+)
 from file_tagger.ui.directory_scan import DirectoryScanWorker
 
 
@@ -329,6 +333,21 @@ def test_scan_directory_for_untagged_runs_qthread_and_finds_nested_file(
         captured["directory"] = directory
 
     monkeypatch.setattr(manager, "show_untagged_files_dialog", capture_files)
+    monkeypatch.setattr(
+        manager,
+        "apply_directory_scan_result",
+        lambda result, directory: capture_files(
+            {
+                file_path: {
+                    decision.tag: decision.confidence
+                    for decision in decisions
+                    if decision.decision != "reject"
+                }
+                for file_path, decisions in result.file_decisions.items()
+            },
+            directory,
+        ),
+    )
 
     manager.scan_directory_for_untagged()
 
@@ -397,6 +416,21 @@ def test_scan_directory_uses_dedicated_bound_session(
         "show_untagged_files_dialog",
         lambda files, directory: captured.update(files=files, directory=directory),
     )
+    monkeypatch.setattr(
+        manager,
+        "apply_directory_scan_result",
+        lambda result, directory: captured.update(
+            files={
+                file_path: {
+                    decision.tag: decision.confidence
+                    for decision in decisions
+                    if decision.decision != "reject"
+                }
+                for file_path, decisions in result.file_decisions.items()
+            },
+            directory=directory,
+        ),
+    )
 
     manager.scan_directory_for_untagged()
 
@@ -440,6 +474,21 @@ def test_scan_result_uses_captured_thread_not_replaced_manager_thread(
         manager,
         "show_untagged_files_dialog",
         lambda files, directory: captured.update(files=files, directory=directory),
+    )
+    monkeypatch.setattr(
+        manager,
+        "apply_directory_scan_result",
+        lambda result, directory: captured.update(
+            files={
+                file_path: {
+                    decision.tag: decision.confidence
+                    for decision in decisions
+                    if decision.decision != "reject"
+                }
+                for file_path, decisions in result.file_decisions.items()
+            },
+            directory=directory,
+        ),
     )
 
     manager.scan_directory_for_untagged()
@@ -506,3 +555,95 @@ def test_directory_preflight_cancel_does_not_start_analysis(
     manager.prepare_directory_scan(preflight)
 
     assert continued == []
+
+
+def test_apply_directory_scan_result_auto_applies_only_accepted_090(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    manager.db_session = SimpleNamespace()
+    result = DirectoryScanResult(
+        file_decisions={
+            "file.txt": (
+                TagDecision(tag="tax", decision="accept", confidence=0.90),
+                TagDecision(tag="finance", decision="accept", confidence=0.89),
+                TagDecision(tag="receipt", decision="review", confidence=0.99),
+            )
+        }
+    )
+
+    applied = []
+    commits = []
+    indexed = []
+    remaining = []
+
+    monkeypatch.setattr(
+        manager,
+        "apply_tags_to_file",
+        lambda file_path, tag_names: applied.append((file_path, tuple(tag_names))) or True,
+    )
+    monkeypatch.setattr(manager, "_get_file", lambda file_path: None)
+    monkeypatch.setattr(
+        manager,
+        "_commit_legacy_changes",
+        lambda **kwargs: commits.append(kwargs) or True,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_index_modern_files",
+        lambda paths: indexed.append(tuple(paths)),
+    )
+    monkeypatch.setattr(
+        manager,
+        "show_untagged_files_dialog",
+        lambda suggestions, directory: remaining.append((suggestions, directory)),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: None,
+    )
+
+    manager.apply_directory_scan_result(result, "directory")
+
+    assert applied == [("file.txt", ("tax",))]
+    assert len(commits) == 1
+    assert indexed == [("file.txt",)]
+    assert remaining == [
+        (
+            {
+                "file.txt": {
+                    "finance": 0.89,
+                    "receipt": 0.99,
+                }
+            },
+            "directory",
+        )
+    ]
+
+
+def test_apply_tags_to_file_reuses_normalized_existing_tag(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+
+    existing_tag = Tag(id=1, name="tax", color="#336699")
+    file_obj = SimpleNamespace(
+        tags=[SimpleNamespace(tag=existing_tag)],
+    )
+    manager.db_session = SimpleNamespace(
+        query=lambda model: SimpleNamespace(
+            all=lambda: [existing_tag],
+        )
+    )
+    monkeypatch.setattr(manager, "_get_file", lambda file_path: file_obj)
+
+    changed = manager.apply_tags_to_file("file.txt", ("ＴＡＸ",))
+
+    assert changed is False

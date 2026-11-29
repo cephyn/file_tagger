@@ -46,7 +46,11 @@ from .persistence.models import File, FileTag, Tag
 from .ollama.readiness import ReadinessReport
 from .password_management import PasswordManagementDialog
 from .tag_suggestion import TagSuggestionDialog
-from .tagging.directory_scan import DirectoryScanPreflight, DirectoryScanResult
+from .tagging.directory_scan import (
+    DirectoryScanPreflight,
+    DirectoryScanResult,
+    partition_directory_decisions,
+)
 from .ui.content_search import ContentSearchWorker
 from .ui.contextual_search import ContextualSearchDialog
 from .ui.cost_confirmation import CloudCostConfirmationDialog
@@ -2272,18 +2276,61 @@ class FileTagManager(QMainWindow):
     ) -> None:
         if not isinstance(result, DirectoryScanResult):
             return
-        suggestions: dict[str, dict[str, float]] = {}
-        for file_path, decisions in result.file_decisions.items():
-            file_suggestions = {
+        self.apply_directory_scan_result(result, directory_path)
+
+    def apply_directory_scan_result(
+        self,
+        result: DirectoryScanResult,
+        directory_path: str,
+    ) -> None:
+        auto_apply, manual_review = partition_directory_decisions(result)
+        changed_paths: list[str] = []
+        auto_applied_tags: set[str] = set()
+
+        for file_path, decisions in auto_apply.items():
+            tag_names = tuple(decision.tag for decision in decisions)
+            changed = self.apply_tags_to_file(file_path, tag_names)
+            if changed:
+                changed_paths.append(file_path)
+                auto_applied_tags.update(tag_names)
+
+        if changed_paths:
+            file_entries = [
+                (
+                    file_path,
+                    self._tag_data(self._get_file(file_path)),
+                )
+                for file_path in changed_paths
+            ]
+            self._commit_legacy_changes(file_paths=file_entries)
+            self._index_modern_files(changed_paths)
+
+        remaining: dict[str, dict[str, float]] = {}
+        for file_path, decisions in manual_review.items():
+            remaining[file_path] = {
                 decision.tag: decision.confidence
                 for decision in decisions
-                if decision.decision != "reject"
             }
-            suggestions[file_path] = file_suggestions
-        self.show_untagged_files_dialog(
-            suggestions,
-            directory_path,
-        )
+
+        if changed_paths:
+            QMessageBox.information(
+                self,
+                "Directory Tags Applied",
+                (
+                    f"Auto-applied {len(auto_applied_tags)} tag(s) to "
+                    f"{len(changed_paths)} file(s).\n"
+                    f"{len(remaining)} file(s) remain for manual review."
+                ),
+            )
+        elif not remaining:
+            QMessageBox.information(
+                self,
+                "Scan Complete",
+                f"No tags were auto-applied in directory:\n{directory_path}",
+            )
+
+        if remaining:
+            self.show_untagged_files_dialog(remaining, directory_path)
 
     def show_untagged_files_dialog(self, untagged_files, directory_path):
         """Show dialog with untagged files and provide options to tag them."""
@@ -2537,7 +2584,7 @@ class FileTagManager(QMainWindow):
     def apply_tags_to_file(self, file_path, tag_names):
         """Apply tags to a single file."""
         if not tag_names:
-            return
+            return False
 
         # Get or create file record
         file_obj = self._get_file(file_path)
@@ -2551,6 +2598,7 @@ class FileTagManager(QMainWindow):
 
         # Add tags (create them if they don't exist)
         existing_tag_ids = {tag.id for tag in self._file_tags(file_obj)}
+        changed = False
         for tag_name in tag_names:
             tag = _resolve_existing_tag(self.db_session, tag_name)
             if not tag:
@@ -2569,8 +2617,10 @@ class FileTagManager(QMainWindow):
             if tag.id not in existing_tag_ids:
                 file_obj.tags.append(FileTag(file=file_obj, tag=tag))
                 existing_tag_ids.add(tag.id)
+                changed = True
 
         # The caller commits the legacy snapshot and queues modern indexing.
+        return changed
 
     def apply_tags_to_files(self, file_paths, tag_names):
         """Apply selected tags to multiple files."""
