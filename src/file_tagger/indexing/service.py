@@ -279,10 +279,21 @@ class IndexingService:
             return False
         if self._repository.cancellation_requested(job_id):
             return False
+        try:
+            state = self._repository.state(job_id)
+        except IndexTransactionError:
+            return False
+        canonical_job_path = str(Path(state.file_path).expanduser().resolve())
         approval = self._batch_approval_for_job(job_id)
         if approval is None:
             return False
         if not approval.approved or approval.provider != "gemini":
+            return False
+        canonical_approval_paths = {
+            str(Path(path).expanduser().resolve())
+            for path in approval.file_paths
+        }
+        if canonical_job_path not in canonical_approval_paths:
             return False
         if approval.model_digest != self._profile.digest:
             return False
@@ -309,10 +320,22 @@ class IndexingService:
                 state.batch_id
             )
             if approval is not None:
-                return approval
+                canonical_approval_paths = {
+                    str(Path(path).expanduser().resolve())
+                    for path in approval.file_paths
+                }
+                if canonical_job_path in canonical_approval_paths:
+                    return approval
+                return None
             approval = self._prepared_gemini_batches.get(state.batch_id)
             if approval is not None:
-                return approval
+                canonical_approval_paths = {
+                    str(Path(path).expanduser().resolve())
+                    for path in approval.file_paths
+                }
+                if canonical_job_path in canonical_approval_paths:
+                    return approval
+            return None
 
         approvals = self._repository.list_gemini_directory_batch_approvals()
         approval = next(

@@ -13,3 +13,18 @@
 - Focused Task 2 suite: 146 passed.
 - Full suite: 676 passed, 62 skipped (opt-in Ollama tests); 2 Docling/Pydantic deprecation warnings.
 - Added regression coverage for cancellation after approval, source/profile/index/provider changes, pricing and estimate changes, and exact gained/removed batch file sets.
+
+## Batch membership gap closure
+
+- RED: `test_directory_batch_rejects_unrelated_file_with_valid_batch_id` failed before the fix because the unrelated job inherited the valid batch approval.
+- RED: `test_directory_batch_rejects_unknown_batch_id_for_member` also failed before the fix because an unknown batch ID could fall back to a path-matched approval.
+- Added canonical job-path membership as a prerequisite for batch approval validity.
+- Jobs carrying a batch ID now resolve only that exact approval; an unknown or unrelated job cannot fall back to another batch.
+- Existing gain/removal and source/profile/index/provider/estimate checks remain in force.
+
+## Final verification
+
+- Membership RED check: 2 failed before implementation, then 2 passed after implementation.
+- Focused Task 2 suite: 148 passed.
+- Ruff: `All checks passed!`
+- Full suite: 678 passed, 62 skipped (opt-in Ollama tests), 2 Docling/Pydantic deprecation warnings.

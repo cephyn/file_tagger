@@ -1323,6 +1323,66 @@ def test_gemini_preflight_stops_before_embedding_until_confirmed(
     assert gateway.texts
 
 
+def test_directory_batch_rejects_unrelated_file_with_valid_batch_id(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-unrelated.sqlite3"
+    member = tmp_path / "member.md"
+    unrelated = tmp_path / "unrelated.md"
+    member.write_text("member", encoding="utf-8")
+    unrelated.write_text("unrelated", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    estimate = service.prepare_gemini_directory_batch((member,))
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+    unrelated_id = service.queue(unrelated, batch_id=estimate.batch_id)
+
+    assert service.batch_approval_is_valid(unrelated_id) is False
+
+
+def test_directory_batch_rejects_unknown_batch_id_for_member(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-unknown.sqlite3"
+    member = tmp_path / "member.md"
+    member.write_text("member", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    estimate = service.prepare_gemini_directory_batch((member,))
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+    unknown_id = service.queue(member, batch_id="unknown-batch-id")
+
+    assert service.batch_approval_is_valid(unknown_id) is False
+
+
 def test_directory_batch_approval_is_stale_after_profile_change(
     tmp_path: Path,
 ) -> None:
