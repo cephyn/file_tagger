@@ -208,12 +208,12 @@ class TagSuggester:
                 "extraction_version": TAG_SUGGESTION_EXTRACTION_VERSION,
                 "file_path": canonical_path,
                 "force_refresh": force_refresh,
-                "cost_confirmed": cost_confirmed,
             }
             if isinstance(self._candidate_service, CandidateService):
                 recommend_kwargs["existing_tags"] = _existing_tag_names(
                     self.db_session
                 )
+                recommend_kwargs["cost_confirmed"] = cost_confirmed
             return self._candidate_service.recommend(
                 document_state,
                 **recommend_kwargs,
