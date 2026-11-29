@@ -492,7 +492,11 @@ def estimate_directory_gemini_batch_cost(
         for document_state in document_states
     )
     tag_output_tokens = file_count * 512
-    vision_job_count = standalone_vision_jobs + (1 if include_vision else 0)
+    vision_job_count = (
+        standalone_vision_jobs
+        if standalone_vision_jobs > 0
+        else (1 if include_vision else 0)
+    )
     vision_input_tokens = vision_job_count * 1024
     vision_output_tokens = vision_job_count * 512
     expected_output_tokens = tag_output_tokens + vision_output_tokens

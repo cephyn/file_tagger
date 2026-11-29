@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from file_tagger.cost_estimator import (
+    DirectoryGeminiBatchEstimate,
     estimate_cloud_cost,
     estimate_directory_gemini_batch_cost,
 )
@@ -88,6 +89,8 @@ def test_directory_preflight_carries_batch_identity_and_chunks() -> None:
         ("document",),
         ((chunk,),),
         provider="gemini",
+        file_paths=("/tmp/source.txt",),
+        file_hashes=("file-hash",),
     )
 
     preflight = DirectoryScanPreflight(
@@ -121,6 +124,8 @@ def test_directory_preflight_source_hash_change_changes_batch_digest() -> None:
         ("document",),
         ((chunk,),),
         provider="gemini",
+        file_paths=("/tmp/source.txt",),
+        file_hashes=("file-hash",),
     )
     original = DirectoryScanPreflight(
         files=(scan_file,),
@@ -129,14 +134,57 @@ def test_directory_preflight_source_hash_change_changes_batch_digest() -> None:
         chunks_by_file={"/tmp/source.txt": (chunk,)},
     )
     changed_file = scan_file.model_copy(update={"file_hash": "changed-file-hash"})
+    changed_estimate = estimate_directory_gemini_batch_cost(
+        ("document",),
+        ((chunk,),),
+        provider="gemini",
+        file_paths=("/tmp/source.txt",),
+        file_hashes=("changed-file-hash",),
+    )
     changed = DirectoryScanPreflight(
         files=(changed_file,),
         provider="gemini",
-        estimate=estimate,
+        estimate=changed_estimate,
         chunks_by_file={"/tmp/source.txt": (chunk,)},
     )
 
     assert original.batch_source_digest != changed.batch_source_digest
+
+
+def test_directory_preflight_recomputes_caller_supplied_stale_batch_digest() -> None:
+    chunk = DocumentChunk(
+        stable_id="chunk-0",
+        ordinal=0,
+        page_number=1,
+        text="document",
+        source_span=(0, 8),
+        content_hash="chunk-hash",
+    )
+    scan_file = DirectoryScanFile(
+        path="/tmp/source.txt",
+        document_state="document",
+        file_hash="file-hash",
+        size=8,
+        modified_ns=1,
+    )
+    estimate = estimate_directory_gemini_batch_cost(
+        ("document",),
+        ((chunk,),),
+        provider="gemini",
+        file_paths=("/tmp/source.txt",),
+        file_hashes=("file-hash",),
+    )
+
+    preflight = DirectoryScanPreflight(
+        files=(scan_file,),
+        provider="gemini",
+        estimate=estimate,
+        batch_source_digest="caller-supplied-stale-digest",
+        chunks_by_file={"/tmp/source.txt": (chunk,)},
+    )
+
+    assert preflight.batch_source_digest != "caller-supplied-stale-digest"
+    assert len(preflight.batch_source_digest) == 64
 
 
 class FakeCandidateService:
@@ -183,6 +231,31 @@ def test_prepare_gemini_directory_scan_makes_no_provider_calls(tmp_path) -> None
     assert preflight.provider == "gemini"
     assert preflight.estimate.requires_confirmation is True
     assert candidate_service.calls == []
+
+
+def test_prepare_gemini_directory_scan_estimates_real_supported_document_chunks(
+    tmp_path,
+) -> None:
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("first document", encoding="utf-8")
+    second.write_text("second document", encoding="utf-8")
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+    )
+
+    preflight = suggester.prepare_directory_scan((str(first), str(second)))
+
+    assert isinstance(preflight.estimate, DirectoryGeminiBatchEstimate)
+    assert preflight.estimate.file_count == 2
+    assert preflight.estimate.chunk_count == 2
+    assert preflight.estimate.embedding_tokens > 0
+    assert set(preflight.chunks_by_file) == {
+        str(first.resolve()),
+        str(second.resolve()),
+    }
+    assert all(preflight.chunks_by_file[path] for path in preflight.chunks_by_file)
 
 
 def test_gemini_preflight_rejects_unconfirmed_cache_miss(tmp_path) -> None:

@@ -170,6 +170,21 @@ def test_directory_batch_source_hash_change_changes_digest() -> None:
     assert original.approved_source_digest != changed.approved_source_digest
 
 
+def test_directory_batch_vision_reserve_does_not_double_count_legacy_flag() -> None:
+    estimate = estimate_directory_gemini_batch_cost(
+        ("image",),
+        ((_chunk("image", 0),),
+        ),
+        provider="gemini",
+        include_vision=True,
+        standalone_vision_jobs=1,
+    )
+
+    assert estimate.vision_input_tokens == 1024
+    assert estimate.vision_output_tokens == 512
+    assert estimate.expected_output_tokens == 1024
+
+
 def test_directory_batch_source_digest_includes_file_path_and_hash() -> None:
     chunks = ((_chunk("x" * 400, 0),),)
     original = estimate_directory_gemini_batch_cost(

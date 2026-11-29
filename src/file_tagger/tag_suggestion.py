@@ -13,6 +13,7 @@ import random
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol
 from pathlib import Path
+from types import SimpleNamespace
 
 from .domain.contracts import ModelProfile, TagDecision
 from .infrastructure.app_paths import AppPaths
@@ -30,7 +31,10 @@ from .tagging.cache import (
     TagRecommendationCache,
 )
 from .tagging.candidate_service import CandidateService
-from .extraction.docling_adapter import extract_document
+from .extraction.docling_adapter import (
+    STANDALONE_IMAGE_SUFFIXES,
+    extract_document,
+)
 from .domain.errors import (
     CloudCostConfirmationRequiredError,
     DirectoryScanSourceChangedError,
@@ -39,7 +43,8 @@ from .domain.errors import (
     UnsupportedDocumentFileError,
     GeminiUnavailableError,
 )
-from .cost_estimator import estimate_tag_analysis_cost
+from .cost_estimator import estimate_directory_gemini_batch_cost
+from .indexing.chunker import DocumentChunk, chunk_document
 from .tagging.directory_scan import (
     DirectoryScanFile,
     DirectoryScanPreflight,
@@ -127,7 +132,9 @@ def _modern_file_tags(file_obj: File) -> list[Tag]:
     return tags
 
 
-def _document_state(file_path: str) -> str:
+def _document_state_and_chunks(
+    file_path: str,
+) -> tuple[str, tuple[DocumentChunk, ...]]:
     mime_type, _ = mimetypes.guess_type(file_path)
     stat = os.stat(file_path)
     content = ""
@@ -138,6 +145,11 @@ def _document_state(file_path: str) -> str:
             content = sample.decode("utf-8", errors="replace").strip()
         except OSError:
             pass
+        pages = (
+            (SimpleNamespace(number=1, markdown=content),)
+            if content
+            else ()
+        )
     else:
         extracted = extract_document(file_path)
         status = getattr(extracted, "status", "complete")
@@ -158,6 +170,13 @@ def _document_state(file_path: str) -> str:
                 reason,
             )
         content = getattr(extracted, "full_markdown", "")
+        extracted_pages = tuple(getattr(extracted, "pages", ()) or ())
+        if extracted_pages:
+            pages = extracted_pages
+        elif content:
+            pages = (SimpleNamespace(number=1, markdown=content),)
+        else:
+            pages = ()
     state = (
         f"Filename: {os.path.basename(file_path)}\n"
         f"Type: {mime_type or 'application/octet-stream'}\n"
@@ -165,7 +184,14 @@ def _document_state(file_path: str) -> str:
     )
     if content:
         state += f"\nContent sample:\n{content}"
-    return _truncate_utf8(state, MAX_DOCUMENT_STATE_SAMPLE_BYTES)
+    document_state = _truncate_utf8(state, MAX_DOCUMENT_STATE_SAMPLE_BYTES)
+    chunks = tuple(chunk_document(pages))
+    return document_state, chunks
+
+
+def _document_state(file_path: str) -> str:
+    document_state, _ = _document_state_and_chunks(file_path)
+    return document_state
 
 
 def _is_plain_text_mime(mime_type: str | None) -> bool:
@@ -452,13 +478,15 @@ class TagSuggester:
 
         scan_files: list[DirectoryScanFile] = []
         skipped_files: list[DirectoryScanSkippedFile] = []
+        chunks_by_file: dict[str, tuple[DocumentChunk, ...]] = {}
+        standalone_vision_jobs = 0
         for file_path in file_paths:
             if cancellation_check is not None and cancellation_check():
                 raise DirectoryScanCancelledError()
             canonical_path = _canonical_path(file_path)
             try:
                 stat = os.stat(canonical_path)
-                document_state = _document_state(canonical_path)
+                document_state, chunks = _document_state_and_chunks(canonical_path)
             except UnsupportedDocumentFileError as exc:
                 skipped_files.append(
                     DirectoryScanSkippedFile(
@@ -486,15 +514,29 @@ class TagSuggester:
                     modified_ns=stat.st_mtime_ns,
                 )
             )
+            chunks_by_file[canonical_path] = chunks
+            if (
+                Path(canonical_path).suffix.casefold()
+                in STANDALONE_IMAGE_SUFFIXES
+            ):
+                standalone_vision_jobs += 1
 
-        estimate = estimate_tag_analysis_cost(
+        estimate = estimate_directory_gemini_batch_cost(
             tuple(scan_file.document_state for scan_file in scan_files),
+            tuple(
+                chunks_by_file[scan_file.path]
+                for scan_file in scan_files
+            ),
             provider,
+            file_paths=tuple(scan_file.path for scan_file in scan_files),
+            file_hashes=tuple(scan_file.file_hash for scan_file in scan_files),
+            standalone_vision_jobs=standalone_vision_jobs,
         )
         return DirectoryScanPreflight(
             files=tuple(scan_files),
             provider=provider,
             estimate=estimate,
+            chunks_by_file=chunks_by_file,
             skipped_files=tuple(skipped_files),
         )
 

@@ -3,7 +3,11 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from ..cost_estimator import CloudCostEstimate, compute_directory_batch_source_digest
+from ..cost_estimator import (
+    CloudCostEstimate,
+    DirectoryGeminiBatchEstimate,
+    compute_directory_batch_source_digest,
+)
 from ..domain.contracts import DomainRecord, TagDecision
 from ..indexing.chunker import DocumentChunk
 
@@ -35,18 +39,10 @@ class DirectoryScanPreflight(DomainRecord):
 
     @model_validator(mode="after")
     def populate_batch_source_identity(self) -> "DirectoryScanPreflight":
-        if self.batch_source_digest:
-            return self
-
         ordered_files = tuple(sorted(self.files, key=lambda item: item.path))
         chunks_by_file = tuple(
             tuple(self.chunks_by_file.get(scan_file.path, ()))
             for scan_file in ordered_files
-        )
-        index_identity = (
-            f"index-v1:"
-            f"{self.estimate.pricing_version}:"
-            f"{','.join(self.estimate.model_ids)}"
         )
         digest = compute_directory_batch_source_digest(
             tuple(scan_file.document_state for scan_file in ordered_files),
@@ -54,8 +50,22 @@ class DirectoryScanPreflight(DomainRecord):
             self.provider,
             file_paths=tuple(scan_file.path for scan_file in ordered_files),
             file_hashes=tuple(scan_file.file_hash for scan_file in ordered_files),
-            index_identity=index_identity,
+            index_identity="directory-index-v1",
         )
+        approved_source_digest = getattr(
+            self.estimate,
+            "approved_source_digest",
+            "",
+        )
+        if (
+            isinstance(self.estimate, DirectoryGeminiBatchEstimate)
+            and approved_source_digest
+            and approved_source_digest != digest
+        ):
+            raise ValueError(
+                "Directory scan batch estimate was approved for stale or "
+                "different source data."
+            )
         object.__setattr__(self, "batch_source_digest", digest)
         return self
 
