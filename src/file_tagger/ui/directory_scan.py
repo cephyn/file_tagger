@@ -3,6 +3,14 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+)
 from sqlalchemy.orm import sessionmaker
 
 from ..domain.contracts import TagDecision
@@ -10,6 +18,44 @@ from ..persistence.models import File
 from ..tag_suggestion import TagSuggester
 from ..tagging.directory_scan import DirectoryScanPreflight, DirectoryScanResult
 from ..utils import iter_visible_files
+
+
+class DirectoryScanOptionsDialog(QDialog):
+    def __init__(
+        self,
+        directory_path: str,
+        parent: Any | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Directory Scan Options")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        directory_label = QLabel(f"Selected directory:\n{directory_path}")
+        directory_label.setWordWrap(True)
+        layout.addWidget(directory_label)
+
+        self.include_subfolders = QCheckBox("Include subfolders")
+        self.include_subfolders.setChecked(True)
+        layout.addWidget(self.include_subfolders)
+
+        button_layout = QHBoxLayout()
+        button_layout.addStretch()
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("cancel_directory_scan")
+        self.cancel_button.clicked.connect(self.reject)
+        button_layout.addWidget(self.cancel_button)
+
+        self.start_button = QPushButton("Start Scan")
+        self.start_button.setObjectName("start_directory_scan")
+        self.start_button.clicked.connect(self.accept)
+        button_layout.addWidget(self.start_button)
+        layout.addLayout(button_layout)
+
+    @property
+    def recursive(self) -> bool:
+        return self.include_subfolders.isChecked()
 
 
 class DirectoryScanWorker(QThread):
@@ -25,6 +71,7 @@ class DirectoryScanWorker(QThread):
         config: Any,
         modern_runtime: Any | None,
         *,
+        recursive: bool = True,
         preflight: DirectoryScanPreflight | None = None,
         cost_confirmed: bool = False,
         sessionmaker_factory: Callable[..., Any] = sessionmaker,
@@ -34,6 +81,7 @@ class DirectoryScanWorker(QThread):
         self.db_session = db_session
         self.config = config
         self.modern_runtime = modern_runtime
+        self.recursive = recursive
         self.preflight = preflight
         self.cost_confirmed = cost_confirmed
         self._sessionmaker_factory = sessionmaker_factory
@@ -75,6 +123,7 @@ class DirectoryScanWorker(QThread):
             files = list(
                 iter_visible_files(
                     self.directory,
+                    recursive=self.recursive,
                     should_stop=lambda: self.stop_requested,
                 )
             )

@@ -54,7 +54,7 @@ from .tagging.directory_scan import (
 from .ui.content_search import ContentSearchWorker
 from .ui.contextual_search import ContextualSearchDialog
 from .ui.cost_confirmation import CloudCostConfirmationDialog
-from .ui.directory_scan import DirectoryScanWorker
+from .ui.directory_scan import DirectoryScanOptionsDialog, DirectoryScanWorker
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
@@ -2155,6 +2155,13 @@ class FileTagManager(QMainWindow):
             )
             return
 
+        options_dialog = DirectoryScanOptionsDialog(dir_path, self)
+        if options_dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        recursive = options_dialog.recursive
+        self._directory_scan_recursive = recursive
+
         # Create progress dialog
         progress = QProgressDialog(
             "Scanning directory for untagged files...", "Cancel", 0, 100, self
@@ -2171,6 +2178,7 @@ class FileTagManager(QMainWindow):
             self.db_session,
             self.config,
             getattr(self, "modern_runtime", None),
+            recursive=recursive,
             sessionmaker_factory=sessionmaker,
         )
         self.scan_thread = scan_thread
@@ -2236,6 +2244,7 @@ class FileTagManager(QMainWindow):
             self.db_session,
             self.config,
             getattr(self, "modern_runtime", None),
+            recursive=getattr(self, "_directory_scan_recursive", True),
             preflight=preflight,
             cost_confirmed=True,
             sessionmaker_factory=sessionmaker,

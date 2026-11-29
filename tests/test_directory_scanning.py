@@ -21,6 +21,177 @@ from file_tagger.tagging.directory_scan import (
     DirectoryScanPreflight,
     DirectoryScanResult,
 )
+from file_tagger.ui.directory_scan import (
+    DirectoryScanOptionsDialog,
+    DirectoryScanWorker,
+)
+
+
+@pytest.fixture(autouse=True)
+def accept_directory_scan_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        DirectoryScanOptionsDialog,
+        "exec",
+        lambda self: QDialog.DialogCode.Accepted,
+    )
+
+
+def test_directory_scan_options_defaults_to_recursive(qtbot) -> None:
+    dialog = DirectoryScanOptionsDialog("/scan/root")
+    qtbot.addWidget(dialog)
+
+    assert dialog.include_subfolders.isChecked() is True
+    assert dialog.recursive is True
+
+
+def test_directory_scan_options_can_disable_recursion(qtbot) -> None:
+    dialog = DirectoryScanOptionsDialog("/scan/root")
+    qtbot.addWidget(dialog)
+    dialog.include_subfolders.setChecked(False)
+
+    assert dialog.recursive is False
+
+
+def test_directory_worker_passes_recursive_choice(
+    tmp_path: Path,
+) -> None:
+    worker = DirectoryScanWorker(
+        str(tmp_path),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+        recursive=False,
+    )
+
+    assert worker.recursive is False
+
+
+def test_directory_worker_run_passes_recursive_choice_to_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    def fake_iter_visible_files(directory, *, recursive=True, should_stop=None):
+        captured["directory"] = directory
+        captured["recursive"] = recursive
+        return iter(())
+
+    monkeypatch.setattr(
+        "file_tagger.ui.directory_scan.iter_visible_files",
+        fake_iter_visible_files,
+    )
+    worker = DirectoryScanWorker(
+        str(tmp_path),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+        recursive=False,
+    )
+
+    worker.run()
+
+    assert captured == {
+        "directory": str(tmp_path),
+        "recursive": False,
+    }
+
+
+def test_directory_scan_options_cancel_starts_no_worker_or_progress(
+    tmp_path: Path,
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    manager.path_display = QLineEdit(str(tmp_path))
+    manager.db_session = SimpleNamespace()
+    manager.config = SimpleNamespace()
+    manager.modern_runtime = None
+
+    monkeypatch.setattr(
+        DirectoryScanOptionsDialog,
+        "exec",
+        lambda self: QDialog.DialogCode.Rejected,
+    )
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.DirectoryScanWorker",
+        lambda *args, **kwargs: pytest.fail(
+            "cancelled options must not construct a worker"
+        ),
+    )
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.QProgressDialog",
+        lambda *args, **kwargs: pytest.fail(
+            "cancelled options must not construct progress"
+        ),
+    )
+    monkeypatch.setattr(
+        TagSuggester,
+        "prepare_directory_scan",
+        lambda *args, **kwargs: pytest.fail(
+            "cancelled options must not prepare provider analysis"
+        ),
+    )
+    monkeypatch.setattr(
+        TagSuggester,
+        "suggest_tags_for_file",
+        lambda *args, **kwargs: pytest.fail(
+            "cancelled options must not call tag analysis"
+        ),
+    )
+
+    manager.scan_directory_for_untagged()
+
+
+def test_directory_scan_manager_passes_top_level_choice(
+    tmp_path: Path,
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    manager.path_display = QLineEdit(str(tmp_path))
+    manager.db_session = SimpleNamespace()
+    manager.config = SimpleNamespace()
+    manager.modern_runtime = None
+
+    captured = {}
+
+    class FakeSignal:
+        def connect(self, *args, **kwargs) -> None:
+            pass
+
+    class FakeWorker:
+        def __init__(self, *args, recursive=True, **kwargs) -> None:
+            captured["recursive"] = recursive
+            self.stop_requested = False
+            self.scan_progress = FakeSignal()
+            self.preflight_ready = FakeSignal()
+            self.scan_finished = FakeSignal()
+            self.scan_error = FakeSignal()
+
+        def start(self) -> None:
+            captured["started"] = True
+
+    def reject_subfolders(self) -> int:
+        self.include_subfolders.setChecked(False)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(DirectoryScanOptionsDialog, "exec", reject_subfolders)
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.DirectoryScanWorker",
+        FakeWorker,
+    )
+
+    manager.scan_directory_for_untagged()
+
+    assert captured == {
+        "recursive": False,
+        "started": True,
+    }
 
 
 def test_iter_visible_files_top_level_only_excludes_nested_files(
