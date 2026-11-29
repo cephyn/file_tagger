@@ -1,9 +1,11 @@
+from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
-from ..cost_estimator import CloudCostEstimate
+from ..cost_estimator import CloudCostEstimate, compute_directory_batch_source_digest
 from ..domain.contracts import DomainRecord, TagDecision
+from ..indexing.chunker import DocumentChunk
 
 
 AUTO_APPLY_CONFIDENCE_THRESHOLD = 0.90
@@ -27,7 +29,35 @@ class DirectoryScanPreflight(DomainRecord):
     files: tuple[DirectoryScanFile, ...] = ()
     provider: Literal["ollama", "gemini"]
     estimate: CloudCostEstimate
+    batch_source_digest: str = ""
+    chunks_by_file: Mapping[str, tuple[DocumentChunk, ...]] = Field(default_factory=dict)
     skipped_files: tuple[DirectoryScanSkippedFile, ...] = ()
+
+    @model_validator(mode="after")
+    def populate_batch_source_identity(self) -> "DirectoryScanPreflight":
+        if self.batch_source_digest:
+            return self
+
+        ordered_files = tuple(sorted(self.files, key=lambda item: item.path))
+        chunks_by_file = tuple(
+            tuple(self.chunks_by_file.get(scan_file.path, ()))
+            for scan_file in ordered_files
+        )
+        index_identity = (
+            f"index-v1:"
+            f"{self.estimate.pricing_version}:"
+            f"{','.join(self.estimate.model_ids)}"
+        )
+        digest = compute_directory_batch_source_digest(
+            tuple(scan_file.document_state for scan_file in ordered_files),
+            chunks_by_file,
+            self.provider,
+            file_paths=tuple(scan_file.path for scan_file in ordered_files),
+            file_hashes=tuple(scan_file.file_hash for scan_file in ordered_files),
+            index_identity=index_identity,
+        )
+        object.__setattr__(self, "batch_source_digest", digest)
+        return self
 
 
 class DirectoryScanResult(DomainRecord):

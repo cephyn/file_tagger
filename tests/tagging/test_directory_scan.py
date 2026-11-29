@@ -2,7 +2,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from file_tagger.cost_estimator import estimate_cloud_cost
+from file_tagger.cost_estimator import (
+    estimate_cloud_cost,
+    estimate_directory_gemini_batch_cost,
+)
 from file_tagger.domain.contracts import TagDecision
 from file_tagger.domain.errors import (
     CloudCostConfirmationRequiredError,
@@ -14,9 +17,12 @@ from file_tagger.tag_suggestion import TagSuggester
 from file_tagger import tag_suggestion
 from file_tagger.tagging.cache import CachedTagRecommendations
 from file_tagger.tagging.directory_scan import (
+    DirectoryScanFile,
     DirectoryScanResult,
+    DirectoryScanPreflight,
     partition_directory_decisions,
 )
+from file_tagger.indexing.chunker import DocumentChunk
 
 
 def make_scan_result(
@@ -60,6 +66,77 @@ def test_partition_never_auto_applies_below_threshold() -> None:
 
     assert auto_apply == {}
     assert [item.tag for item in manual_review["file.txt"]] == ["tax"]
+
+
+def test_directory_preflight_carries_batch_identity_and_chunks() -> None:
+    chunk = DocumentChunk(
+        stable_id="chunk-0",
+        ordinal=0,
+        page_number=1,
+        text="document",
+        source_span=(0, 8),
+        content_hash="chunk-hash",
+    )
+    scan_file = DirectoryScanFile(
+        path="/tmp/source.txt",
+        document_state="document",
+        file_hash="file-hash",
+        size=8,
+        modified_ns=1,
+    )
+    estimate = estimate_directory_gemini_batch_cost(
+        ("document",),
+        ((chunk,),),
+        provider="gemini",
+    )
+
+    preflight = DirectoryScanPreflight(
+        files=(scan_file,),
+        provider="gemini",
+        estimate=estimate,
+        chunks_by_file={"/tmp/source.txt": (chunk,)},
+    )
+
+    assert preflight.chunks_by_file["/tmp/source.txt"] == (chunk,)
+    assert len(preflight.batch_source_digest) == 64
+
+
+def test_directory_preflight_source_hash_change_changes_batch_digest() -> None:
+    chunk = DocumentChunk(
+        stable_id="chunk-0",
+        ordinal=0,
+        page_number=1,
+        text="document",
+        source_span=(0, 8),
+        content_hash="chunk-hash",
+    )
+    scan_file = DirectoryScanFile(
+        path="/tmp/source.txt",
+        document_state="document",
+        file_hash="file-hash",
+        size=8,
+        modified_ns=1,
+    )
+    estimate = estimate_directory_gemini_batch_cost(
+        ("document",),
+        ((chunk,),),
+        provider="gemini",
+    )
+    original = DirectoryScanPreflight(
+        files=(scan_file,),
+        provider="gemini",
+        estimate=estimate,
+        chunks_by_file={"/tmp/source.txt": (chunk,)},
+    )
+    changed_file = scan_file.model_copy(update={"file_hash": "changed-file-hash"})
+    changed = DirectoryScanPreflight(
+        files=(changed_file,),
+        provider="gemini",
+        estimate=estimate,
+        chunks_by_file={"/tmp/source.txt": (chunk,)},
+    )
+
+    assert original.batch_source_digest != changed.batch_source_digest
 
 
 class FakeCandidateService:
