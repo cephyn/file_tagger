@@ -77,4 +77,3 @@ class CloudCostConfirmationDialog(QDialog):
         button_layout.addWidget(self.cancel_button)
         button_layout.addWidget(self.start_button)
         layout.addLayout(button_layout)
-
