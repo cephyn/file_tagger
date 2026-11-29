@@ -318,3 +318,38 @@ def test_tag_name_migration_merges_case_variants(tmp_path: Path) -> None:
     assert tags == [(canonical_id, "Adventure")]
     assert associations == [(file_id, canonical_id)]
     assert "uq_tags_normalized_name" in index_names
+
+
+def test_directory_gemini_batch_approval_table_exists_with_identity(
+    schema_database: Path,
+) -> None:
+    with sqlite3.connect(schema_database) as connection:
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(directory_gemini_batch_approvals)"
+            )
+        }
+        indexes = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA index_list(directory_gemini_batch_approvals)"
+            )
+        }
+
+    assert {
+        "batch_id",
+        "approved",
+        "provider",
+        "model_digest",
+        "index_version",
+        "source_digest",
+        "file_count",
+        "pricing_version",
+        "estimate_usd_expected",
+        "estimate_usd_minimum",
+        "estimate_usd_maximum",
+        "created_at",
+        "updated_at",
+    } <= columns
+    assert any("batch_id" in index_name for index_name in indexes)

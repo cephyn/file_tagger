@@ -1,14 +1,18 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from hashlib import sha256
 import inspect
 from pathlib import Path
 from typing import Any, TypeVar, cast
+from uuid import uuid4
 
 from ..cost_estimator import (
     CloudCostEstimate,
+    DirectoryGeminiBatchEstimate,
+    compute_directory_batch_source_digest,
+    estimate_directory_gemini_batch_cost,
     estimate_cloud_cost,
 )
 from ..domain.contracts import ModelProfile
@@ -21,12 +25,18 @@ from ..extraction.docling_adapter import (
     ExtractedDocument,
     STANDALONE_IMAGE_SUFFIXES,
 )
+from ..persistence.models import GeminiDirectoryBatchApproval
 from .chunker import DocumentChunk, chunk_document
 from .embedder import EmbeddedChunk, EmbeddingBatchResult, embed_document_chunks
 from .repository import IndexingRepository, JobCheckpoint, JobState
 
 CancellationCheck = Callable[[], bool]
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class GeminiDirectoryBatchEstimate(DirectoryGeminiBatchEstimate):
+    batch_id: str = ""
 
 
 class _IndexingCancelled(Exception):
@@ -97,6 +107,10 @@ class IndexingService:
             raise ValueError("The embedding profile must have dimensions.")
         self._index_version = selected_index_version
         self._chunker = chunker
+        self._prepared_gemini_batches: dict[
+            str,
+            GeminiDirectoryBatchApproval,
+        ] = {}
         if recover_on_startup:
             self.recover_abandoned()
 
@@ -109,6 +123,165 @@ class IndexingService:
 
     def queue_many(self, file_paths: Iterable[str | Path]) -> tuple[int, ...]:
         return self._repository.queue_many(file_paths)
+
+    def prepare_gemini_directory_batch(
+        self,
+        file_paths: Iterable[str | Path],
+    ) -> GeminiDirectoryBatchEstimate:
+        if self._cloud_provider != "gemini":
+            raise ValueError("Gemini directory batch preparation requires the Gemini provider.")
+
+        canonical_paths = tuple(
+            sorted(
+                {
+                    str(Path(file_path).expanduser().resolve())
+                    for file_path in file_paths
+                }
+            )
+        )
+        document_states: list[str] = []
+        chunks_by_file: list[tuple[DocumentChunk, ...]] = []
+        file_hashes: list[str] = []
+        standalone_vision_jobs = 0
+
+        for canonical_path in canonical_paths:
+            extracted = self._extract(canonical_path)
+            if not isinstance(extracted, ExtractedDocument):
+                raise IndexTransactionError(
+                    "The extractor did not return an extracted document."
+                )
+            if extracted.status == "failed":
+                raise IndexTransactionError(
+                    "Document extraction failed during batch preflight."
+                )
+            document_state = extracted.full_markdown
+            if not document_state:
+                document_state = "\n\n".join(
+                    page.markdown
+                    for page in extracted.pages
+                    if page.markdown
+                )
+            chunks = tuple(
+                self._chunker(extracted.pages)
+            )
+            _, _, file_hash = self._source_signature(canonical_path)
+            document_states.append(document_state)
+            chunks_by_file.append(chunks)
+            file_hashes.append(file_hash)
+            if (
+                Path(canonical_path).suffix.casefold()
+                in STANDALONE_IMAGE_SUFFIXES
+            ):
+                standalone_vision_jobs += 1
+
+        batch_id = uuid4().hex
+        base_estimate = estimate_directory_gemini_batch_cost(
+            tuple(document_states),
+            tuple(chunks_by_file),
+            "gemini",
+            file_paths=canonical_paths,
+            file_hashes=tuple(file_hashes),
+            index_identity=self._index_version,
+            standalone_vision_jobs=standalone_vision_jobs,
+        )
+        estimate_values = {
+            field.name: getattr(base_estimate, field.name)
+            for field in dataclass_fields(base_estimate)
+        }
+        estimate = GeminiDirectoryBatchEstimate(
+            batch_id=batch_id,
+            **estimate_values,
+        )
+        approval = self._repository.create_gemini_directory_batch_approval(
+            batch_id,
+            provider="gemini",
+            model_digest=self._profile.digest,
+            index_version=self._index_version,
+            source_digest=estimate.approved_source_digest,
+            file_count=estimate.file_count,
+            pricing_version=estimate.pricing_version,
+            estimate_usd_expected=estimate.estimated_usd_expected,
+            estimate_usd_minimum=estimate.estimated_usd_minimum,
+            estimate_usd_maximum=estimate.estimated_usd_maximum,
+            approved=False,
+            file_paths=canonical_paths,
+        )
+        self._prepared_gemini_batches[batch_id] = approval
+        return estimate
+
+    def approve_gemini_directory_batch(self, batch_id: str) -> bool:
+        approval = self._repository.load_gemini_directory_batch_approval(batch_id)
+        if approval is None:
+            approval = self._prepared_gemini_batches.get(batch_id)
+        if approval is None:
+            return False
+        if self._cloud_provider != "gemini" or approval.provider != "gemini":
+            return False
+        if approval.model_digest != self._profile.digest:
+            return False
+        if approval.index_version != self._index_version:
+            return False
+        if not approval.file_paths:
+            return False
+        if self._batch_has_cancelled_job(approval.file_paths):
+            return False
+        if not self._batch_source_digest_is_current(approval):
+            return False
+        updated = self._repository.set_gemini_directory_batch_approval(
+            batch_id,
+            approved=True,
+        )
+        if updated is None:
+            return False
+        self._prepared_gemini_batches[batch_id] = updated
+        return True
+
+    def batch_approval_is_valid(self, job_id: int) -> bool:
+        if self._cloud_provider != "gemini":
+            return False
+        if self._repository.cancellation_requested(job_id):
+            return False
+        try:
+            state = self._repository.state(job_id)
+        except IndexTransactionError:
+            return False
+        canonical_job_path = str(Path(state.file_path).expanduser().resolve())
+
+        approvals = self._repository.list_gemini_directory_batch_approvals()
+        approval = next(
+            (
+                candidate
+                for candidate in approvals
+                if canonical_job_path in tuple(
+                    str(Path(path).expanduser().resolve())
+                    for path in candidate.file_paths
+                )
+            ),
+            None,
+        )
+        if approval is None:
+            approval = next(
+                (
+                    candidate
+                    for candidate in self._prepared_gemini_batches.values()
+                    if canonical_job_path in tuple(
+                        str(Path(path).expanduser().resolve())
+                        for path in candidate.file_paths
+                    )
+                ),
+                None,
+            )
+        if approval is None:
+            return False
+        if not approval.approved or approval.provider != "gemini":
+            return False
+        if approval.model_digest != self._profile.digest:
+            return False
+        if approval.index_version != self._index_version:
+            return False
+        if self._batch_has_cancelled_job(approval.file_paths):
+            return False
+        return self._batch_source_digest_is_current(approval)
 
     def cloud_cost_estimate(self, job_id: int) -> CloudCostEstimate | None:
         if self._cloud_provider != "gemini":
@@ -568,6 +741,76 @@ class IndexingService:
         return bool(cancellation_check and cancellation_check()) or (
             self._repository.cancellation_requested(job_id)
         )
+
+    def _batch_has_cancelled_job(self, file_paths: Sequence[str]) -> bool:
+        canonical_paths = {
+            str(Path(file_path).expanduser().resolve())
+            for file_path in file_paths
+        }
+        for state in self._repository.resumable_jobs():
+            if (
+                str(Path(state.file_path).expanduser().resolve()) in canonical_paths
+                and self._repository.cancellation_requested(state.id)
+            ):
+                return True
+        return False
+
+    def _batch_source_digest_is_current(
+        self,
+        approval: GeminiDirectoryBatchApproval,
+    ) -> bool:
+        if approval.file_count != len(approval.file_paths):
+            return False
+        document_states: list[str] = []
+        chunks_by_file: list[tuple[DocumentChunk, ...]] = []
+        file_hashes: list[str] = []
+        canonical_paths = tuple(
+            sorted(
+                {
+                    str(Path(file_path).expanduser().resolve())
+                    for file_path in approval.file_paths
+                }
+            )
+        )
+        if len(canonical_paths) != len(approval.file_paths):
+            return False
+        try:
+            for canonical_path in canonical_paths:
+                extracted = self._extract(canonical_path)
+                if not isinstance(extracted, ExtractedDocument):
+                    return False
+                if extracted.status == "failed":
+                    return False
+                document_state = extracted.full_markdown
+                if not document_state:
+                    document_state = "\n\n".join(
+                        page.markdown
+                        for page in extracted.pages
+                        if page.markdown
+                    )
+                chunks = tuple(self._chunker(extracted.pages))
+                _, _, file_hash = self._source_signature(canonical_path)
+                document_states.append(document_state)
+                chunks_by_file.append(chunks)
+                file_hashes.append(file_hash)
+        except (
+            OSError,
+            IndexTransactionError,
+            ValueError,
+            RuntimeError,
+            ImportError,
+        ):
+            return False
+
+        current_digest = compute_directory_batch_source_digest(
+            tuple(document_states),
+            tuple(chunks_by_file),
+            "gemini",
+            file_paths=canonical_paths,
+            file_hashes=tuple(file_hashes),
+            index_identity=self._index_version,
+        )
+        return current_digest == approval.source_digest
 
     def _pause_owned(
         self,

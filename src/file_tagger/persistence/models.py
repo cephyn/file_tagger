@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
+from pydantic import BaseModel, ConfigDict, Field
 
 from sqlalchemy import (
     BigInteger,
@@ -24,6 +26,30 @@ def utc_now() -> datetime:
 
 class Base(DeclarativeBase):
     pass
+
+
+class GeminiDirectoryBatchApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    batch_id: str = Field(min_length=1)
+    approved: bool = False
+    provider: str = Field(min_length=1)
+    model_digest: str = Field(min_length=1)
+    index_version: str = Field(min_length=1)
+    source_digest: str = Field(min_length=1)
+    file_count: int = Field(ge=0)
+    pricing_version: str = Field(min_length=1)
+    estimate_usd_expected: Decimal = Field(ge=0)
+    estimate_usd_minimum: Decimal = Field(ge=0)
+    estimate_usd_maximum: Decimal = Field(ge=0)
+    file_paths: tuple[str, ...] = ()
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    approved_at: datetime | None = None
+
+    @property
+    def file_set(self) -> tuple[str, ...]:
+        return self.file_paths
 
 
 class File(Base):
@@ -245,6 +271,49 @@ class IndexJob(Base):
     )
 
     file: Mapped[File | None] = relationship(back_populates="index_jobs")
+
+
+class GeminiDirectoryBatchApprovalRecord(Base):
+    __tablename__ = "directory_gemini_batch_approvals"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id",
+            name="uq_directory_gemini_batch_approval_batch_id",
+        ),
+    )
+
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        primary_key=True,
+    )
+    approved: Mapped[bool] = mapped_column(default=False, nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_digest: Mapped[str] = mapped_column(String(255), nullable=False)
+    index_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    pricing_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    estimate_usd_expected: Mapped[float] = mapped_column(Float, nullable=False)
+    estimate_usd_minimum: Mapped[float] = mapped_column(Float, nullable=False)
+    estimate_usd_maximum: Mapped[float] = mapped_column(Float, nullable=False)
+    file_paths: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    record_json: Mapped[str] = mapped_column(Text, nullable=False)
+    checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
 
 
 class IndexJobCheckpointChunk(Base):

@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import json
 import mimetypes
@@ -20,6 +21,8 @@ from ..persistence.models import (
     Chunk,
     Document,
     File,
+    GeminiDirectoryBatchApproval,
+    GeminiDirectoryBatchApprovalRecord,
     IndexJob,
     IndexJobCheckpointChunk,
     Page,
@@ -559,6 +562,246 @@ class IndexingRepository:
             session.flush()
             return True
 
+    def create_gemini_directory_batch_approval(
+        self,
+        batch_id: str,
+        *,
+        provider: str,
+        model_digest: str,
+        index_version: str,
+        source_digest: str,
+        file_count: int,
+        pricing_version: str,
+        estimate_usd_expected: Decimal | float | str,
+        estimate_usd_minimum: Decimal | float | str,
+        estimate_usd_maximum: Decimal | float | str,
+        approved: bool = False,
+        file_paths: Sequence[str] | None = None,
+        file_set: Sequence[str] | None = None,
+    ) -> GeminiDirectoryBatchApproval:
+        canonical_paths = tuple(
+            sorted(
+                {
+                    self._canonical_path(path)
+                    for path in (file_paths if file_paths is not None else file_set or ())
+                }
+            )
+        )
+        now = self._clock()
+        with self._session_factory.begin() as session:
+            existing = session.scalar(
+                select(GeminiDirectoryBatchApprovalRecord).where(
+                    GeminiDirectoryBatchApprovalRecord.batch_id == batch_id
+                )
+            )
+            existing_identity = None
+            if existing is not None:
+                existing_identity = (
+                    existing.provider,
+                    existing.model_digest,
+                    existing.index_version,
+                    existing.source_digest,
+                    existing.file_count,
+                    existing.pricing_version,
+                    Decimal(str(existing.estimate_usd_expected)).quantize(
+                        Decimal("0.000001")
+                    ),
+                    Decimal(str(existing.estimate_usd_minimum)).quantize(
+                        Decimal("0.000001")
+                    ),
+                    Decimal(str(existing.estimate_usd_maximum)).quantize(
+                        Decimal("0.000001")
+                    ),
+                    tuple(existing.file_paths),
+                )
+            identity = (
+                provider,
+                model_digest,
+                index_version,
+                source_digest,
+                file_count,
+                pricing_version,
+                Decimal(str(estimate_usd_expected)).quantize(Decimal("0.000001")),
+                Decimal(str(estimate_usd_minimum)).quantize(Decimal("0.000001")),
+                Decimal(str(estimate_usd_maximum)).quantize(Decimal("0.000001")),
+                canonical_paths,
+            )
+            approved_value = bool(approved) if existing_identity == identity else False
+            created_at = existing.created_at if existing is not None else now
+            payload = {
+                "batch_id": batch_id,
+                "approved": approved_value,
+                "provider": provider,
+                "model_digest": model_digest,
+                "index_version": index_version,
+                "source_digest": source_digest,
+                "file_count": file_count,
+                "pricing_version": pricing_version,
+                "estimate_usd_expected": str(
+                    Decimal(str(estimate_usd_expected)).quantize(
+                        Decimal("0.000001")
+                    )
+                ),
+                "estimate_usd_minimum": str(
+                    Decimal(str(estimate_usd_minimum)).quantize(
+                        Decimal("0.000001")
+                    )
+                ),
+                "estimate_usd_maximum": str(
+                    Decimal(str(estimate_usd_maximum)).quantize(
+                        Decimal("0.000001")
+                    )
+                ),
+                "file_paths": list(canonical_paths),
+                "approved_at": (
+                    now.isoformat()
+                    if approved_value
+                    else None
+                ),
+                "created_at": created_at.isoformat(),
+                "updated_at": now.isoformat(),
+            }
+            record = GeminiDirectoryBatchApproval.model_validate(payload)
+            record_payload = record.model_dump(mode="json")
+            record_json = json.dumps(
+                record_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            checksum = self._approval_checksum(record_payload)
+
+            values = {
+                "approved": record.approved,
+                "provider": record.provider,
+                "model_digest": record.model_digest,
+                "index_version": record.index_version,
+                "source_digest": record.source_digest,
+                "file_count": record.file_count,
+                "pricing_version": record.pricing_version,
+                "estimate_usd_expected": float(record.estimate_usd_expected),
+                "estimate_usd_minimum": float(record.estimate_usd_minimum),
+                "estimate_usd_maximum": float(record.estimate_usd_maximum),
+                "file_paths": list(record.file_paths),
+                "record_json": record_json,
+                "checksum": checksum,
+                "approved_at": record.approved_at,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            if existing is None:
+                session.add(
+                    GeminiDirectoryBatchApprovalRecord(
+                        batch_id=batch_id,
+                        **values,
+                    )
+                )
+            else:
+                for key, value in values.items():
+                    setattr(existing, key, value)
+            session.flush()
+            return record
+
+    def load_gemini_directory_batch_approval(
+        self,
+        batch_id: str,
+    ) -> GeminiDirectoryBatchApproval | None:
+        with self._session_factory() as session:
+            row = session.scalar(
+                select(GeminiDirectoryBatchApprovalRecord).where(
+                    GeminiDirectoryBatchApprovalRecord.batch_id == batch_id
+                )
+            )
+            if row is None:
+                return None
+            try:
+                payload = json.loads(row.record_json)
+                if not isinstance(payload, dict):
+                    return None
+                if row.checksum != self._approval_checksum(payload):
+                    return None
+                record = GeminiDirectoryBatchApproval.model_validate(payload)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                return None
+            if (
+                record.batch_id != row.batch_id
+                or record.approved != row.approved
+                or record.provider != row.provider
+                or record.model_digest != row.model_digest
+                or record.index_version != row.index_version
+                or record.source_digest != row.source_digest
+                or record.file_count != row.file_count
+                or record.pricing_version != row.pricing_version
+                or tuple(record.file_paths) != tuple(row.file_paths)
+                or abs(record.estimate_usd_expected - Decimal(str(row.estimate_usd_expected)))
+                > Decimal("0.000001")
+                or abs(record.estimate_usd_minimum - Decimal(str(row.estimate_usd_minimum)))
+                > Decimal("0.000001")
+                or abs(record.estimate_usd_maximum - Decimal(str(row.estimate_usd_maximum)))
+                > Decimal("0.000001")
+            ):
+                return None
+            return record
+
+    def set_gemini_directory_batch_approval(
+        self,
+        batch_id: str,
+        *,
+        approved: bool,
+    ) -> GeminiDirectoryBatchApproval | None:
+        record = self.load_gemini_directory_batch_approval(batch_id)
+        if record is None:
+            return None
+        now = self._clock()
+        updated = record.model_copy(
+            update={
+                "approved": approved,
+                "approved_at": now if approved else None,
+                "updated_at": now,
+            }
+        )
+        payload = updated.model_dump(mode="json")
+        record_json = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        checksum = self._approval_checksum(payload)
+        with self._session_factory.begin() as session:
+            row = session.scalar(
+                select(GeminiDirectoryBatchApprovalRecord).where(
+                    GeminiDirectoryBatchApprovalRecord.batch_id == batch_id
+                )
+            )
+            if row is None:
+                return None
+            row.approved = approved
+            row.approved_at = now if approved else None
+            row.updated_at = now
+            row.record_json = record_json
+            row.checksum = checksum
+            session.flush()
+        return updated
+
+    def list_gemini_directory_batch_approvals(
+        self,
+    ) -> tuple[GeminiDirectoryBatchApproval, ...]:
+        with self._session_factory() as session:
+            batch_ids = tuple(
+                session.scalars(
+                    select(GeminiDirectoryBatchApprovalRecord.batch_id).order_by(
+                        GeminiDirectoryBatchApprovalRecord.batch_id
+                    )
+                )
+            )
+        return tuple(
+            record
+            for batch_id in batch_ids
+            if (record := self.load_gemini_directory_batch_approval(batch_id))
+            is not None
+        )
+
     def fail(
         self,
         job_id: int,
@@ -974,6 +1217,16 @@ class IndexingRepository:
 
     @staticmethod
     def _checkpoint_checksum(payload: dict[str, Any]) -> str:
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        return sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _approval_checksum(payload: dict[str, Any]) -> str:
         encoded = json.dumps(
             payload,
             sort_keys=True,

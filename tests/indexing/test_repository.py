@@ -86,3 +86,85 @@ def test_confirming_wrong_model_digest_does_not_approve(tmp_path: Path) -> None:
     )
 
     assert confirmed is False
+
+
+def test_directory_batch_approval_defaults_to_unapproved(tmp_path: Path) -> None:
+    database = tmp_path / "approval.sqlite3"
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+
+    approval = repository.create_gemini_directory_batch_approval(
+        batch_id="batch-one",
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:source",
+        file_count=2,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.010000",
+        estimate_usd_minimum="0.005000",
+        estimate_usd_maximum="0.020000",
+        file_paths=(r"C:\docs\one.md", r"C:\docs\two.md"),
+    )
+
+    assert approval.approved is False
+
+
+def test_directory_batch_approval_load_survives_repository_restart(tmp_path: Path) -> None:
+    database = tmp_path / "approval-restart.sqlite3"
+    upgrade_database(database)
+    first = IndexingRepository(create_session_factory(database))
+    created = first.create_gemini_directory_batch_approval(
+        batch_id="batch-restart",
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:source",
+        file_count=1,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.010000",
+        estimate_usd_minimum="0.005000",
+        estimate_usd_maximum="0.020000",
+        file_paths=(r"C:\docs\guide.md",),
+    )
+
+    restarted = IndexingRepository(create_session_factory(database))
+    loaded = restarted.load_gemini_directory_batch_approval(created.batch_id)
+
+    assert loaded is not None
+    assert loaded.batch_id == "batch-restart"
+    assert loaded.approved is False
+
+
+def test_directory_batch_approval_recreate_resets_old_approval(tmp_path: Path) -> None:
+    database = tmp_path / "approval-file-set.sqlite3"
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    first = repository.create_gemini_directory_batch_approval(
+        batch_id="batch-file-set",
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:one",
+        file_count=1,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.010000",
+        estimate_usd_minimum="0.005000",
+        estimate_usd_maximum="0.020000",
+        file_paths=(r"C:\docs\one.md",),
+    )
+    changed = repository.create_gemini_directory_batch_approval(
+        batch_id=first.batch_id,
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:two",
+        file_count=2,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.020000",
+        estimate_usd_minimum="0.010000",
+        estimate_usd_maximum="0.040000",
+        file_paths=(r"C:\docs\one.md", r"C:\docs\two.md"),
+    )
+
+    assert changed.approved is False
