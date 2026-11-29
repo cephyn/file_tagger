@@ -36,6 +36,7 @@ from .domain.errors import (
     DirectoryScanSourceChangedError,
     DirectoryScanCancelledError,
     DirectoryScanProviderChangedError,
+    UnsupportedDocumentFileError,
     GeminiUnavailableError,
 )
 from .cost_estimator import estimate_tag_analysis_cost
@@ -43,6 +44,7 @@ from .tagging.directory_scan import (
     DirectoryScanFile,
     DirectoryScanPreflight,
     DirectoryScanResult,
+    DirectoryScanSkippedFile,
 )
 from .adapters.ollama.gateway import OllamaGateway
 from .adapters.gemini.gateway import GEMINI_EMBEDDING_MODEL
@@ -53,7 +55,7 @@ MAX_DOCUMENT_STATE_SAMPLE_BYTES = 16 * 1024
 _MISSING_RUNTIME_VALUE = object()
 _TRUNCATION_MARKER = "\n[truncated]"
 _STRUCTURED_TEXT_SUBTYPES = frozenset(
-    {"calendar", "csv", "html", "rtf", "sgml", "xml"}
+    {"calendar", "html", "rtf", "sgml", "xml"}
 )
 TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v1"
 
@@ -137,7 +139,25 @@ def _document_state(file_path: str) -> str:
         except OSError:
             pass
     else:
-        content = extract_document(file_path).full_markdown
+        extracted = extract_document(file_path)
+        status = getattr(extracted, "status", "complete")
+        failure = getattr(extracted, "failure", None)
+        if status == "failed" or failure == "unsupported":
+            diagnostics = getattr(extracted, "diagnostics", ())
+            reason = next(
+                (
+                    diagnostic.message
+                    for diagnostic in diagnostics
+                    if getattr(diagnostic, "message", None)
+                ),
+                "The file format is unsupported or could not be recognized.",
+            )
+            raise UnsupportedDocumentFileError(
+                file_path,
+                _file_type_label(file_path),
+                reason,
+            )
+        content = getattr(extracted, "full_markdown", "")
     state = (
         f"Filename: {os.path.basename(file_path)}\n"
         f"Type: {mime_type or 'application/octet-stream'}\n"
@@ -157,6 +177,14 @@ def _is_plain_text_mime(mime_type: str | None) -> bool:
         and media_type == "text"
         and subtype not in _STRUCTURED_TEXT_SUBTYPES
     )
+
+
+def _file_type_label(file_path: str) -> str:
+    mime_type, _ = mimetypes.guess_type(file_path)
+    suffix = Path(file_path).suffix.casefold()
+    if mime_type:
+        return f"{suffix or mime_type} ({mime_type})"
+    return suffix or "unknown"
 
 
 def _truncate_utf8(value: str, limit: int) -> str:
@@ -423,12 +451,32 @@ class TagSuggester:
                     provider = "ollama"
 
         scan_files: list[DirectoryScanFile] = []
+        skipped_files: list[DirectoryScanSkippedFile] = []
         for file_path in file_paths:
             if cancellation_check is not None and cancellation_check():
                 raise DirectoryScanCancelledError()
             canonical_path = _canonical_path(file_path)
-            stat = os.stat(canonical_path)
-            document_state = _document_state(canonical_path)
+            try:
+                stat = os.stat(canonical_path)
+                document_state = _document_state(canonical_path)
+            except UnsupportedDocumentFileError as exc:
+                skipped_files.append(
+                    DirectoryScanSkippedFile(
+                        path=canonical_path,
+                        file_type=exc.file_type,
+                        reason=exc.reason,
+                    )
+                )
+                continue
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                skipped_files.append(
+                    DirectoryScanSkippedFile(
+                        path=canonical_path,
+                        file_type=_file_type_label(canonical_path),
+                        reason=f"Could not read or parse the file: {exc}",
+                    )
+                )
+                continue
             scan_files.append(
                 DirectoryScanFile(
                     path=canonical_path,
@@ -447,6 +495,7 @@ class TagSuggester:
             files=tuple(scan_files),
             provider=provider,
             estimate=estimate,
+            skipped_files=tuple(skipped_files),
         )
 
     def recommend_preflight_tags(
@@ -479,6 +528,7 @@ class TagSuggester:
             )
 
         file_decisions: dict[str, tuple[TagDecision, ...]] = {}
+        skipped_files = list(preflight.skipped_files)
         for scan_file in preflight.files:
             if cancellation_check is not None and cancellation_check():
                 raise DirectoryScanCancelledError()
@@ -505,8 +555,35 @@ class TagSuggester:
                 if preflight.provider == "gemini" and not cost_confirmed:
                     raise CloudCostConfirmationRequiredError(preflight.estimate)
                 raise
+            except (
+                UnsupportedDocumentFileError,
+                OSError,
+                ValueError,
+                RuntimeError,
+                ImportError,
+            ) as exc:
+                if isinstance(exc, UnsupportedDocumentFileError):
+                    skipped_files.append(
+                        DirectoryScanSkippedFile(
+                            path=scan_file.path,
+                            file_type=exc.file_type,
+                            reason=exc.reason,
+                        )
+                    )
+                else:
+                    skipped_files.append(
+                        DirectoryScanSkippedFile(
+                            path=scan_file.path,
+                            file_type=_file_type_label(scan_file.path),
+                            reason=f"Could not read or analyze the file: {exc}",
+                        )
+                    )
+                continue
             file_decisions[scan_file.path] = recommendations.decisions
-        return DirectoryScanResult(file_decisions=file_decisions)
+        return DirectoryScanResult(
+            file_decisions=file_decisions,
+            skipped_files=tuple(skipped_files),
+        )
 
     def suggest_tags_for_file(
         self,

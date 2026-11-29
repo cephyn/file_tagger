@@ -23,6 +23,7 @@ from .directory_scan import (
     DirectoryScanFile,
     DirectoryScanPreflight,
     DirectoryScanResult,
+    DirectoryScanSkippedFile,
     partition_directory_decisions,
 )
 
@@ -39,6 +40,7 @@ __all__ = (
     "DirectoryScanFile",
     "DirectoryScanPreflight",
     "DirectoryScanResult",
+    "DirectoryScanSkippedFile",
     "decide_tags",
     "decide_tags_async",
     "recommend_tags",

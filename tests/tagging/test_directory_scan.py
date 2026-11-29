@@ -11,6 +11,7 @@ from file_tagger.domain.errors import (
     DirectoryScanSourceChangedError,
 )
 from file_tagger.tag_suggestion import TagSuggester
+from file_tagger import tag_suggestion
 from file_tagger.tagging.cache import CachedTagRecommendations
 from file_tagger.tagging.directory_scan import (
     DirectoryScanResult,
@@ -183,6 +184,54 @@ def test_directory_preflight_rejects_changed_source_before_analysis(tmp_path) ->
         )
 
     assert candidate_service.calls == []
+
+
+def test_directory_preflight_skips_unsupported_file_and_continues(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unsupported = tmp_path / "table.weird"
+    supported = tmp_path / "notes.txt"
+    unsupported.write_bytes(b"unsupported")
+    supported.write_text("supported document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=True)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+
+    def fake_extract(file_path: str):
+        if str(file_path).endswith(".weird"):
+            return SimpleNamespace(
+                status="failed",
+                failure="unsupported",
+                full_markdown="",
+                diagnostics=(),
+            )
+        return SimpleNamespace(full_markdown="supported document")
+
+    monkeypatch.setattr(tag_suggestion, "extract_document", fake_extract)
+
+    preflight = suggester.prepare_directory_scan(
+        (str(unsupported), str(supported))
+    )
+
+    assert [item.path for item in preflight.files] == [str(supported.resolve())]
+    assert [item.path for item in preflight.skipped_files] == [
+        str(unsupported.resolve())
+    ]
+    assert preflight.skipped_files[0].file_type == ".weird"
+
+    result = suggester.recommend_preflight_tags(
+        preflight,
+        cost_confirmed=True,
+    )
+
+    assert str(supported.resolve()) in result.file_decisions
+    assert [item.path for item in result.skipped_files] == [
+        str(unsupported.resolve())
+    ]
 
 
 def test_directory_preflight_rejects_provider_change(tmp_path) -> None:

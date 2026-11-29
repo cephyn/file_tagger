@@ -73,6 +73,16 @@ class DirectoryScanProviderChangedError(FileTaggerError):
         self.active_provider = active_provider
 
 
+class UnsupportedDocumentFileError(FileTaggerError):
+    """Raised when a file format cannot be extracted by the current parser."""
+
+    def __init__(self, file_path: str, file_type: str, reason: str) -> None:
+        super().__init__(reason)
+        self.file_path = file_path
+        self.file_type = file_type
+        self.reason = reason
+
+
 class ModelMissingError(FileTaggerError):
     """Raised when a required Ollama model is not installed."""
 

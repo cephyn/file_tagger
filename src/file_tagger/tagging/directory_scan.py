@@ -17,14 +17,22 @@ class DirectoryScanFile(DomainRecord):
     modified_ns: int = Field(ge=0)
 
 
+class DirectoryScanSkippedFile(DomainRecord):
+    path: str = Field(min_length=1)
+    file_type: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class DirectoryScanPreflight(DomainRecord):
     files: tuple[DirectoryScanFile, ...] = ()
     provider: Literal["ollama", "gemini"]
     estimate: CloudCostEstimate
+    skipped_files: tuple[DirectoryScanSkippedFile, ...] = ()
 
 
 class DirectoryScanResult(DomainRecord):
     file_decisions: dict[str, tuple[TagDecision, ...]] = Field(default_factory=dict)
+    skipped_files: tuple[DirectoryScanSkippedFile, ...] = ()
 
 
 def partition_directory_decisions(

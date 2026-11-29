@@ -609,7 +609,32 @@ def test_document_state_raw_reads_plain_text_only(
     assert "plain text remains useful" in state
 
 
-@pytest.mark.parametrize("suffix", [".csv", ".html", ".json", ".pdf"])
+def test_document_state_raw_reads_csv_as_text(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger import tag_suggestion
+
+    source = tmp_path / "ruins.csv"
+    source.write_text("name,count\nGoblin,12\n", encoding="utf-8")
+
+    def unexpected_extraction(file_path: str, **kwargs: Any) -> str:
+        del file_path, kwargs
+        raise AssertionError("CSV must not be sent to Docling")
+
+    monkeypatch.setattr(
+        tag_suggestion,
+        "extract_document",
+        unexpected_extraction,
+    )
+
+    state = tag_suggestion._document_state(str(source))
+
+    assert "name,count" in state
+    assert "Goblin,12" in state
+
+
+@pytest.mark.parametrize("suffix", [".html", ".json", ".pdf"])
 def test_document_state_extracts_structured_and_non_text_files(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

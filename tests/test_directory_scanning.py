@@ -944,3 +944,50 @@ def test_apply_tags_to_file_reuses_normalized_existing_tag(
     changed = manager.apply_tags_to_file("file.txt", ("ＴＡＸ",))
 
     assert changed is False
+
+
+def test_apply_directory_scan_result_reports_skipped_file_type(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    manager.db_session = SimpleNamespace()
+
+    from file_tagger.tagging.directory_scan import DirectoryScanSkippedFile
+
+    result = DirectoryScanResult(
+        file_decisions={},
+        skipped_files=(
+            DirectoryScanSkippedFile(
+                path="C:/Arcane/table.weird",
+                file_type=".weird",
+                reason="The file format is unsupported.",
+            ),
+        ),
+    )
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args, **kwargs: warnings.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        manager,
+        "show_untagged_files_dialog",
+        lambda *args, **kwargs: None,
+    )
+
+    manager.apply_directory_scan_result(result, "C:/Arcane")
+
+    assert len(warnings) == 1
+    message = warnings[0][0][2]
+    assert "table.weird" in message
+    assert ".weird" in message
+    assert "unsupported" in message

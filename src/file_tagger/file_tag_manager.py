@@ -2346,6 +2346,24 @@ class FileTagManager(QMainWindow):
 
         if remaining:
             self.show_untagged_files_dialog(remaining, directory_path)
+        if result.skipped_files:
+            lines = []
+            for skipped in result.skipped_files:
+                name = os.path.basename(skipped.path)
+                lines.append(
+                    f"{name} [{skipped.file_type}] - {skipped.reason}"
+                )
+            shown = "\n".join(lines[:20])
+            if len(lines) > 20:
+                shown += f"\n...and {len(lines) - 20} more"
+            QMessageBox.warning(
+                self,
+                "Unsupported Files Skipped",
+                (
+                    f"{len(lines)} file(s) could not be scanned and were skipped:\n\n"
+                    f"{shown}"
+                ),
+            )
 
     def show_untagged_files_dialog(self, untagged_files, directory_path):
         """Show dialog with untagged files and provide options to tag them."""
