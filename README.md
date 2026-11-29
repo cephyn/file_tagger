@@ -157,6 +157,11 @@ an expected USD cost, a minimum/maximum range, token counts, model IDs, and the
 pricing assumptions used. Processing remains paused until you explicitly approve
 it; canceling leaves the indexing job resumable and makes no Gemini calls.
 
+For a Gemini directory scan, this confirmation is shown once for the complete
+batch. It includes the tag-analysis and embedding work for every eligible file,
+and approved batch jobs do not show another per-file cost dialog. Direct
+single-file indexing retains its own per-file confirmation.
+
 The estimate is a planning range, not a final invoice. Provider tokenization,
 output length, retries, account discounts, caching, and tax can change the
 bill. Ollama remains local and requires no cloud-cost confirmation. Interactive
@@ -170,11 +175,11 @@ scanning of the selected directory and its nested folders. Turn the option off
 to scan only the selected directory and exclude nested folders.
 
 Directory scans prepare a local preflight for every eligible untagged file.
-For Gemini, the preflight shows one aggregate tag-analysis estimate before any
-candidate or decision calls begin. Canceling leaves the scan stopped and makes
-no Gemini calls for that scan. The directory estimate does not approve modern
-index embeddings or RAG chat; those operations retain their existing separate
-confirmation flow.
+For Gemini, the preflight shows one aggregate batch estimate covering both
+tag analysis and embeddings for all eligible files before any candidate,
+decision, or embedding calls begin. Canceling leaves the scan stopped and makes
+no Gemini calls for that scan. The directory estimate does not approve RAG chat;
+chat queries retain their separate cost flow.
 
 An accepted recommendation is applied automatically only when its confidence
 is `0.90` or higher. Accepted recommendations below `0.90`, review decisions,

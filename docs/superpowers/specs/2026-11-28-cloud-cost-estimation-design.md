@@ -13,8 +13,11 @@ analysis call is made.
   or measure the estimate.
 - For directory scans, aggregate one tag-analysis estimate across every eligible
   file and show it once before any Gemini candidate or decision call begins.
-- Directory tag-analysis approval never approves Gemini embeddings or RAG chat.
-  Those operations retain their own confirmation boundaries.
+- For directory scans, aggregate one batch estimate that includes tag analysis
+  and embeddings across every eligible file. That batch approval suppresses
+  later per-file embedding confirmations for valid batch jobs.
+- Directory batch approval never approves RAG chat. Chat retains its own
+  confirmation boundary.
 - Cover Gemini embeddings and one tag-analysis pass:
   - all document chunks for `gemini-embedding-2`
   - candidate generation for `gemini-4-hydrogen`
