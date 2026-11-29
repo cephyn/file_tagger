@@ -60,6 +60,19 @@ class CloudCostConfirmationDialog(QDialog):
         self.range_label.setObjectName("cloud_cost_range")
         layout.addWidget(self.range_label)
 
+        self.scope_label = QLabel(
+            (
+                "Includes tag analysis and embeddings for the complete "
+                "directory batch."
+                if is_directory_batch
+                else ""
+            )
+        )
+        self.scope_label.setObjectName("cloud_cost_scope")
+        self.scope_label.setWordWrap(True)
+        if is_directory_batch:
+            layout.addWidget(self.scope_label)
+
         self.token_label = QLabel(
             (
                 f"Eligible files: {estimate.file_count}\n"

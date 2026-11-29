@@ -847,6 +847,124 @@ def test_directory_preflight_cancel_does_not_start_analysis(
     assert continued == []
 
 
+def _batch_preflight_with_id(batch_id: str) -> DirectoryScanPreflight:
+    from dataclasses import fields as dataclass_fields
+
+    from file_tagger.cost_estimator import estimate_directory_gemini_batch_cost
+    from file_tagger.indexing.service import GeminiDirectoryBatchEstimate
+
+    base_estimate = estimate_directory_gemini_batch_cost(
+        (), (), provider="gemini", file_paths=(), file_hashes=()
+    )
+    estimate_values = {
+        field.name: getattr(base_estimate, field.name)
+        for field in dataclass_fields(base_estimate)
+    }
+    estimate = GeminiDirectoryBatchEstimate(batch_id=batch_id, **estimate_values)
+    return DirectoryScanPreflight(files=(), provider="gemini", estimate=estimate)
+
+
+def test_cancel_directory_batch_shows_no_secondary_popup(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    preflight = _batch_preflight_with_id("batch-cancelled")
+
+    shown_estimates = []
+
+    class CountingDialog:
+        def __init__(self, estimate, parent=None):
+            del parent
+            shown_estimates.append(estimate)
+
+        def exec(self):
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.CloudCostConfirmationDialog",
+        CountingDialog,
+    )
+
+    approval_calls = []
+    manager.modern_runtime = SimpleNamespace(
+        approve_gemini_directory_batch=lambda batch_id: approval_calls.append(
+            batch_id
+        )
+        or True,
+    )
+
+    continued = []
+    monkeypatch.setattr(
+        manager,
+        "_continue_directory_scan",
+        lambda received: continued.append(received),
+    )
+
+    manager.prepare_directory_scan(preflight)
+
+    assert len(shown_estimates) == 1
+    assert continued == []
+    assert approval_calls == []
+
+
+def test_stale_directory_batch_restart_requires_one_new_popup(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    stale_preflight = _batch_preflight_with_id("stale-batch")
+    fresh_preflight = _batch_preflight_with_id("fresh-batch")
+
+    shown_estimates = []
+
+    class CountingDialog:
+        def __init__(self, estimate, parent=None):
+            del parent
+            shown_estimates.append(estimate)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.CloudCostConfirmationDialog",
+        CountingDialog,
+    )
+
+    approval_calls = []
+    manager.modern_runtime = SimpleNamespace(
+        approve_gemini_directory_batch=lambda batch_id: approval_calls.append(
+            batch_id
+        )
+        or batch_id == "fresh-batch",
+    )
+
+    continued = []
+    monkeypatch.setattr(
+        manager,
+        "_continue_directory_scan",
+        lambda received: continued.append(received),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args, **kwargs: None,
+    )
+
+    manager.prepare_directory_scan(stale_preflight)
+    assert len(shown_estimates) == 1
+    assert continued == []
+
+    manager.prepare_directory_scan(fresh_preflight)
+    assert len(shown_estimates) == 2
+    assert continued == [fresh_preflight]
+    assert approval_calls == ["stale-batch", "fresh-batch"]
+
+
 def test_apply_directory_scan_result_auto_applies_only_accepted_090(
     qtbot,
     monkeypatch: pytest.MonkeyPatch,

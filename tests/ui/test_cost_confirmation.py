@@ -2,6 +2,7 @@ from PySide6.QtWidgets import QDialog
 
 from file_tagger.cost_estimator import (
     estimate_cloud_cost,
+    estimate_directory_gemini_batch_cost,
     estimate_tag_analysis_cost,
 )
 from file_tagger.indexing.chunker import DocumentChunk
@@ -85,3 +86,48 @@ def test_dialog_identifies_directory_tag_analysis_estimate(qtbot) -> None:
 
     assert "directory" in text.lower()
     assert "tag analysis" in text.lower()
+
+
+def _directory_batch_estimate():
+    chunk = DocumentChunk(
+        stable_id="chunk-1",
+        ordinal=0,
+        page_number=1,
+        text="x" * 400,
+        source_span=(0, 400),
+        content_hash="hash",
+    )
+    return estimate_directory_gemini_batch_cost(
+        ("z" * 400,),
+        [(chunk,)],
+        provider="gemini",
+        file_paths=("C:\\library\\a.md",),
+        file_hashes=("hash-a",),
+    )
+
+
+def test_directory_batch_dialog_shows_combined_tag_and_embedding_copy(qtbot) -> None:
+    dialog = CloudCostConfirmationDialog(_directory_batch_estimate())
+    qtbot.addWidget(dialog)
+
+    text = "\n".join(
+        label.text()
+        for label in (
+            dialog.title_label,
+            dialog.scope_label,
+            dialog.token_label,
+        )
+    )
+
+    assert (
+        "Includes tag analysis and embeddings for the complete directory "
+        "batch" in text
+    )
+
+
+def test_single_file_dialog_does_not_show_directory_batch_scope_copy(qtbot) -> None:
+    dialog = CloudCostConfirmationDialog(_estimate())
+    qtbot.addWidget(dialog)
+
+    assert dialog.scope_label.text() == ""
+    assert "complete directory batch" not in dialog.scope_label.text()

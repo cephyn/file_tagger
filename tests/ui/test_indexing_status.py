@@ -1004,3 +1004,221 @@ def test_indexing_status_emits_cost_confirmation_before_completion(qtbot) -> Non
     assert payload["job_id"] == 41
     assert payload["estimate"].provider == "gemini"
     assert "awaiting" in status.phase_label.text().lower()
+
+
+def test_gemini_directory_batch_shows_one_popup_and_starts_all_jobs(
+    qtbot, monkeypatch
+) -> None:
+    from dataclasses import fields as dataclass_fields
+
+    from PySide6.QtWidgets import QDialog
+
+    from file_tagger import file_tag_manager
+    from file_tagger.cost_estimator import estimate_directory_gemini_batch_cost
+    from file_tagger.domain.contracts import TagDecision
+    from file_tagger.indexing.service import GeminiDirectoryBatchEstimate
+    from file_tagger.tagging.directory_scan import (
+        DirectoryScanFile,
+        DirectoryScanPreflight,
+        DirectoryScanResult,
+    )
+
+    paths = [
+        "C:\\library\\one.md",
+        "C:\\library\\two.md",
+        "C:\\library\\three.md",
+    ]
+    document_states = tuple(f"document body {index}" * 40 for index in range(len(paths)))
+    chunk_tuples = tuple(
+        (
+            DocumentChunk(
+                stable_id=f"chunk-{index}",
+                ordinal=0,
+                page_number=1,
+                text="x" * 400,
+                source_span=(0, 400),
+                content_hash=f"hash-{index}",
+            ),
+        )
+        for index in range(len(paths))
+    )
+    file_hashes = tuple(f"file-hash-{index}" for index in range(len(paths)))
+
+    base_estimate = estimate_directory_gemini_batch_cost(
+        document_states,
+        chunk_tuples,
+        provider="gemini",
+        file_paths=tuple(paths),
+        file_hashes=file_hashes,
+    )
+    estimate_values = {
+        field.name: getattr(base_estimate, field.name)
+        for field in dataclass_fields(base_estimate)
+    }
+    estimate = GeminiDirectoryBatchEstimate(batch_id="batch-1", **estimate_values)
+
+    scan_files = tuple(
+        DirectoryScanFile(
+            path=path,
+            document_state=document_states[index],
+            file_hash=file_hashes[index],
+            size=100,
+            modified_ns=1,
+        )
+        for index, path in enumerate(paths)
+    )
+    chunks_by_file = {
+        path: chunk_tuples[index] for index, path in enumerate(paths)
+    }
+    preflight = DirectoryScanPreflight(
+        files=scan_files,
+        provider="gemini",
+        estimate=estimate,
+        chunks_by_file=chunks_by_file,
+    )
+
+    manager = file_tag_manager.FileTagManager.__new__(
+        file_tag_manager.FileTagManager
+    )
+    file_tag_manager.QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    manager.logger = logging.getLogger("directory-batch-popup-test")
+
+    shown_estimates = []
+
+    class CountingDialog:
+        def __init__(self, dialog_estimate, parent=None):
+            del parent
+            shown_estimates.append(dialog_estimate)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(
+        file_tag_manager,
+        "CloudCostConfirmationDialog",
+        CountingDialog,
+    )
+
+    manager.modern_runtime = SimpleNamespace(
+        approve_gemini_directory_batch=lambda batch_id: batch_id == "batch-1",
+    )
+
+    continued = []
+
+    def fake_continue(received_preflight):
+        continued.append(received_preflight)
+        result = DirectoryScanResult(
+            file_decisions={
+                path: (
+                    TagDecision(
+                        tag="research", decision="accept", confidence=0.95
+                    ),
+                )
+                for path in paths
+            }
+        )
+        manager.apply_directory_scan_result(result, "C:\\library")
+
+    manager._continue_directory_scan = fake_continue
+    manager.apply_tags_to_file = lambda path, tags: True
+    manager._get_file = lambda path: None
+    manager._commit_legacy_changes = lambda **kwargs: None
+    monkeypatch.setattr(
+        file_tag_manager.QMessageBox,
+        "information",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        file_tag_manager.QMessageBox,
+        "warning",
+        lambda *args, **kwargs: None,
+    )
+
+    class BatchIndexingService:
+        cancel_requested = False
+
+        def __init__(self) -> None:
+            self.queued_paths: tuple[str, ...] = ()
+            self.queued_batch_id: str | None = None
+            self._next_job_id = 500
+            self._resume_calls: dict[int, int] = {}
+            self.cost_popups: list[int] = []
+
+        def queue_many(self, job_paths, *, batch_id=None):
+            self.queued_paths = tuple(job_paths)
+            self.queued_batch_id = batch_id
+            job_ids = []
+            for _ in job_paths:
+                job_id = self._next_job_id
+                self._next_job_id += 1
+                self._resume_calls[job_id] = 0
+                job_ids.append(job_id)
+            return job_ids
+
+        def batch_approval_is_valid(self, job_id) -> bool:
+            del job_id
+            return True
+
+        def resume(self, job_id, *, cancellation_check=None):
+            del cancellation_check
+            self._resume_calls[job_id] += 1
+            if self._resume_calls[job_id] == 1:
+                return SimpleNamespace(
+                    job_id=job_id,
+                    status="awaiting_confirmation",
+                    file_path="",
+                    revision=None,
+                    total_count=1,
+                    processed_count=0,
+                    failed_count=0,
+                    retry_count=0,
+                    failure={
+                        "code": "cloud_cost_confirmation_required",
+                        "summary": "approval required",
+                    },
+                )
+            return SimpleNamespace(
+                job_id=job_id,
+                status="completed",
+                file_path="",
+                revision=1,
+                total_count=1,
+                processed_count=1,
+                failed_count=0,
+                retry_count=0,
+                failure=None,
+            )
+
+        def cloud_cost_estimate(self, job_id):
+            self.cost_popups.append(job_id)
+            raise AssertionError(
+                "a per-file cost popup must not be requested once the "
+                "directory batch is approved"
+            )
+
+    service = BatchIndexingService()
+    status = IndexingStatus(service)
+    qtbot.addWidget(status)
+    manager.indexing_status = status
+
+    per_file_popups: list[object] = []
+    status.cost_confirmation_required.connect(
+        lambda payload: per_file_popups.append(payload)
+    )
+
+    manager.prepare_directory_scan(preflight)
+
+    qtbot.waitUntil(
+        lambda: len(service._resume_calls) == 3
+        and all(count >= 2 for count in service._resume_calls.values()),
+        timeout=5000,
+    )
+
+    assert continued == [preflight]
+    assert shown_estimates == [estimate]
+    assert service.queued_batch_id == "batch-1"
+    assert service.queued_paths == tuple(paths)
+    assert per_file_popups == []
+    assert service.cost_popups == []
+
