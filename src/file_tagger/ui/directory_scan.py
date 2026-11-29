@@ -146,6 +146,7 @@ class DirectoryScanWorker(QThread):
         finally:
             if (
                 owns_scan_session
+                and scan_session is not None
                 and callable(getattr(scan_session, "close", None))
             ):
                 scan_session.close()

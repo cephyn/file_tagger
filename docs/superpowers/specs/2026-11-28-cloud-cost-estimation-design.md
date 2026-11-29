@@ -11,6 +11,10 @@ analysis call is made.
 
 - Produce estimates locally from extracted text; no cloud call is made to prepare
   or measure the estimate.
+- For directory scans, aggregate one tag-analysis estimate across every eligible
+  file and show it once before any Gemini candidate or decision call begins.
+- Directory tag-analysis approval never approves Gemini embeddings or RAG chat.
+  Those operations retain their own confirmation boundaries.
 - Cover Gemini embeddings and one tag-analysis pass:
   - all document chunks for `gemini-embedding-2`
   - candidate generation for `gemini-4-hydrogen`
@@ -89,6 +93,11 @@ The estimate result is immutable and contains:
 - chunk count
 - output reserve assumptions
 - a provider-pricing label/version
+
+Directory scans use the same immutable estimate shape for a batch of local
+document states. The aggregate contains one candidate pass and one decision pass
+per file, plus a 512-token output reserve per file. It excludes embeddings and
+vision work, and Ollama remains a zero-cost, no-confirmation local result.
 
 The confirmation is persisted with the job checkpoint. A queued or resumed job
 cannot cross the embedding boundary until it has explicit approval. Cancel leaves

@@ -11,7 +11,7 @@ import mimetypes
 import os
 import random
 from collections.abc import Sequence
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from pathlib import Path
 
 from .domain.contracts import ModelProfile, TagDecision
@@ -216,7 +216,6 @@ class TagSuggester:
                 "extraction_version": TAG_SUGGESTION_EXTRACTION_VERSION,
                 "file_path": canonical_path,
                 "force_refresh": force_refresh,
-                "cost_confirmed": cost_confirmed,
             }
             if isinstance(self._candidate_service, CandidateService):
                 recommend_kwargs["existing_tags"] = _existing_tag_names(
@@ -389,18 +388,24 @@ class TagSuggester:
         self,
         file_paths: Sequence[str],
     ) -> DirectoryScanPreflight:
-        provider = _runtime_provider(self.modern_runtime)
-        if provider is None:
+        runtime_provider = _runtime_provider(self.modern_runtime)
+        provider: Literal["ollama", "gemini"]
+        if runtime_provider == "gemini":
+            provider = "gemini"
+        elif runtime_provider == "ollama":
+            provider = "ollama"
+        else:
+            provider = "ollama"
             get_provider = getattr(self.config, "get_ai_provider", None)
             if callable(get_provider):
                 try:
                     configured_provider = get_provider()
                 except Exception:
                     configured_provider = None
-                if configured_provider in ("ollama", "gemini"):
-                    provider = configured_provider
-        if provider not in ("ollama", "gemini"):
-            provider = "ollama"
+                if configured_provider == "gemini":
+                    provider = "gemini"
+                elif configured_provider == "ollama":
+                    provider = "ollama"
 
         scan_files: list[DirectoryScanFile] = []
         for file_path in file_paths:

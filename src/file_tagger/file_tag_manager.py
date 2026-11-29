@@ -58,7 +58,7 @@ from .ui.directory_scan import DirectoryScanWorker
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
-from .utils import is_dark_color, get_score_color, iter_visible_files, open_file, open_containing_folder
+from .utils import is_dark_color, get_score_color, open_file, open_containing_folder
 from .infrastructure.app_paths import AppPaths
 from .infrastructure.database import normalize_tag_key
 from .modern_context import ModernIndexingUnavailable, ModernSearchUnavailable

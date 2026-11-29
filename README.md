@@ -155,6 +155,22 @@ output length, retries, account discounts, caching, and tax can change the
 bill. Ollama remains local and requires no cloud-cost confirmation. Interactive
 RAG chat is outside this file-index preflight and is handled separately.
 
+### Directory scan auto-tagging
+
+Directory scans prepare a local preflight for every eligible untagged file.
+For Gemini, the preflight shows one aggregate tag-analysis estimate before any
+candidate or decision calls begin. Canceling leaves the scan stopped and makes
+no Gemini calls for that scan. The directory estimate does not approve modern
+index embeddings or RAG chat; those operations retain their existing separate
+confirmation flow.
+
+An accepted recommendation is applied automatically only when its confidence
+is `0.90` or higher. Accepted recommendations below `0.90`, review decisions,
+and ambiguous results remain in the manual review dialog. Existing tags are
+matched with normalized spellings so case or Unicode variants do not create
+duplicate tags. Ollama directory scans remain local and require no cloud-cost
+confirmation.
+
 ## Per-user data
 
 Normal runtime data is stored outside the repository:

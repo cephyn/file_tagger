@@ -21,7 +21,6 @@ from file_tagger.tagging.directory_scan import (
     DirectoryScanPreflight,
     DirectoryScanResult,
 )
-from file_tagger.ui.directory_scan import DirectoryScanWorker
 
 
 def test_iter_visible_files_includes_root_and_nested_files(tmp_path: Path) -> None:
