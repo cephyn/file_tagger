@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..cost_estimator import CloudCostEstimate
+from ..cost_estimator import CloudCostEstimate, DirectoryGeminiBatchEstimate
 
 
 class CloudCostConfirmationDialog(QDialog):
@@ -22,15 +22,26 @@ class CloudCostConfirmationDialog(QDialog):
         self.setMinimumWidth(520)
 
         layout = QVBoxLayout(self)
+        is_directory_batch = isinstance(
+            estimate,
+            DirectoryGeminiBatchEstimate,
+        )
         is_directory_tag_analysis = (
-            estimate.chunk_count == 0
+            not is_directory_batch
+            and estimate.chunk_count == 0
             and estimate.embedding_tokens == 0
             and estimate.provider == "gemini"
         )
         self.title_label = QLabel(
-            "Estimated Gemini directory tag analysis cost"
-            if is_directory_tag_analysis
-            else "Estimated Gemini cost"
+            (
+                "Estimated Gemini directory batch cost"
+                if is_directory_batch
+                else (
+                    "Estimated Gemini directory tag analysis cost"
+                    if is_directory_tag_analysis
+                    else "Estimated Gemini cost"
+                )
+            )
         )
         self.title_label.setObjectName("cloud_cost_title")
         layout.addWidget(self.title_label)
@@ -50,7 +61,12 @@ class CloudCostConfirmationDialog(QDialog):
         layout.addWidget(self.range_label)
 
         self.token_label = QLabel(
-            f"Chunks: {estimate.chunk_count}\n"
+            (
+                f"Eligible files: {estimate.file_count}\n"
+                if is_directory_batch
+                else ""
+            )
+            + f"Chunks: {estimate.chunk_count}\n"
             f"Embedding input: {estimate.embedding_tokens} tokens\n"
             f"Candidate input: {estimate.candidate_input_tokens} tokens\n"
             f"Decision input: {estimate.decision_input_tokens} tokens\n"

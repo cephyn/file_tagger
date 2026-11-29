@@ -483,7 +483,12 @@ class FileTagManager(QMainWindow):
             )
             return False
 
-    def _index_modern_files(self, file_paths: Iterable[str]) -> bool:
+    def _index_modern_files(
+        self,
+        file_paths: Iterable[str],
+        *,
+        batch_id: str | None = None,
+    ) -> bool:
         paths = list(file_paths)
         indexing_status = getattr(self, "indexing_status", None)
         if indexing_status is None:
@@ -494,7 +499,12 @@ class FileTagManager(QMainWindow):
         try:
             if callable(getattr(indexing_status, "setVisible", None)):
                 indexing_status.setVisible(True)
-            indexing_status.start_many(paths)
+            start_many = getattr(indexing_status, "start_many", None)
+            if callable(start_many):
+                try:
+                    start_many(paths, batch_id=batch_id)
+                except TypeError:
+                    start_many(paths)
             self._set_modern_index_status(
                 f"Modern indexing queued for {len(paths)} file(s)."
             )
@@ -2227,6 +2237,21 @@ class FileTagManager(QMainWindow):
                     "Gemini directory analysis cancelled; no cloud calls were made."
                 )
             return
+        batch_id = getattr(preflight.estimate, "batch_id", "")
+        if batch_id:
+            approve_batch = getattr(
+                getattr(self, "modern_runtime", None),
+                "approve_gemini_directory_batch",
+                None,
+            )
+            if callable(approve_batch) and not approve_batch(batch_id):
+                QMessageBox.warning(
+                    self,
+                    "Cost Confirmation",
+                    "The Gemini directory batch is stale or cancelled; no cloud calls were made.",
+                )
+                return
+        setattr(self, "_directory_scan_batch_id", batch_id or "")
         self._continue_directory_scan(preflight)
 
     def _continue_directory_scan(
@@ -2317,7 +2342,18 @@ class FileTagManager(QMainWindow):
                 for file_path in changed_paths
             ]
             self._commit_legacy_changes(file_paths=file_entries)
-            self._index_modern_files(changed_paths)
+            directory_batch_id = getattr(
+                self,
+                "_directory_scan_batch_id",
+                None,
+            )
+            if directory_batch_id:
+                self._index_modern_files(
+                    changed_paths,
+                    batch_id=directory_batch_id,
+                )
+            else:
+                self._index_modern_files(changed_paths)
 
         remaining: dict[str, dict[str, float]] = {}
         for file_path, decisions in manual_review.items():

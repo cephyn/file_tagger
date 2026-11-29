@@ -43,7 +43,10 @@ from .domain.errors import (
     UnsupportedDocumentFileError,
     GeminiUnavailableError,
 )
-from .cost_estimator import estimate_directory_gemini_batch_cost
+from .cost_estimator import (
+    DirectoryGeminiBatchEstimate,
+    estimate_directory_gemini_batch_cost,
+)
 from .indexing.chunker import DocumentChunk, chunk_document
 from .tagging.directory_scan import (
     DirectoryScanFile,
@@ -555,6 +558,18 @@ class TagSuggester:
             file_hashes=tuple(scan_file.file_hash for scan_file in scan_files),
             standalone_vision_jobs=standalone_vision_jobs,
         )
+        if provider == "gemini":
+            prepare_batch = getattr(
+                self.modern_runtime,
+                "prepare_gemini_directory_batch",
+                None,
+            )
+            if callable(prepare_batch):
+                persisted_estimate = prepare_batch(
+                    tuple(scan_file.path for scan_file in scan_files)
+                )
+                if isinstance(persisted_estimate, DirectoryGeminiBatchEstimate):
+                    estimate = persisted_estimate
         return DirectoryScanPreflight(
             files=tuple(scan_files),
             provider=provider,

@@ -168,3 +168,88 @@ def test_directory_batch_approval_recreate_resets_old_approval(tmp_path: Path) -
     )
 
     assert changed.approved is False
+
+
+def test_directory_batch_approval_recreate_with_removed_file_resets_approval(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "approval-file-removal.sqlite3"
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    first = repository.create_gemini_directory_batch_approval(
+        batch_id="batch-removed",
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:one",
+        file_count=2,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.020000",
+        estimate_usd_minimum="0.010000",
+        estimate_usd_maximum="0.040000",
+        file_paths=(r"C:\docs\one.md", r"C:\docs\two.md"),
+    )
+    approved = repository.set_gemini_directory_batch_approval(
+        first.batch_id,
+        approved=True,
+    )
+    assert approved is not None
+    assert approved.approved is True
+
+    removed = repository.create_gemini_directory_batch_approval(
+        batch_id=first.batch_id,
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:one",
+        file_count=1,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.010000",
+        estimate_usd_minimum="0.005000",
+        estimate_usd_maximum="0.020000",
+        file_paths=(r"C:\docs\one.md",),
+    )
+
+    assert removed.approved is False
+
+
+def test_directory_batch_approval_recreate_with_changed_pricing_resets_approval(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "approval-pricing.sqlite3"
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    first = repository.create_gemini_directory_batch_approval(
+        batch_id="batch-pricing",
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:one",
+        file_count=1,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.010000",
+        estimate_usd_minimum="0.005000",
+        estimate_usd_maximum="0.020000",
+        file_paths=(r"C:\docs\one.md",),
+    )
+    approved = repository.set_gemini_directory_batch_approval(
+        first.batch_id,
+        approved=True,
+    )
+    assert approved is not None
+
+    changed = repository.create_gemini_directory_batch_approval(
+        batch_id=first.batch_id,
+        provider="gemini",
+        model_digest="sha256:model",
+        index_version="embeddinggemma@sha256:model:768",
+        source_digest="sha256:one",
+        file_count=1,
+        pricing_version="gemini-config-v1",
+        estimate_usd_expected="0.012345",
+        estimate_usd_minimum="0.006173",
+        estimate_usd_maximum="0.024690",
+        file_paths=(r"C:\docs\one.md",),
+    )
+
+    assert changed.approved is False

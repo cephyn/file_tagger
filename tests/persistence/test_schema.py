@@ -353,3 +353,13 @@ def test_directory_gemini_batch_approval_table_exists_with_identity(
         "updated_at",
     } <= columns
     assert any("batch_id" in index_name for index_name in indexes)
+
+
+def test_index_jobs_support_directory_batch_binding(schema_database: Path) -> None:
+    with sqlite3.connect(schema_database) as connection:
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(index_jobs)")
+        }
+
+    assert "batch_id" in columns

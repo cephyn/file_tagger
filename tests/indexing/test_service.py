@@ -1480,3 +1480,209 @@ def test_directory_batch_provider_mismatch_rejects_approval(
     )
 
     assert ollama.batch_approval_is_valid(job_id) is False
+
+
+def test_directory_batch_cancel_after_approval_invalidates_every_job(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-cancel-approved.sqlite3"
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("first", encoding="utf-8")
+    second.write_text("second", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    gateway = CountingGateway(texts=[])
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=gateway,
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    estimate = service.prepare_gemini_directory_batch((first, second))
+    first_id, second_id = service.queue_many(
+        (first, second),
+        batch_id=estimate.batch_id,
+    )
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+    service.cancel(first_id)
+
+    assert service.batch_approval_is_valid(first_id) is False
+    assert service.batch_approval_is_valid(second_id) is False
+    gateway.texts.clear()
+    assert service.resume(second_id).status == "awaiting_confirmation"
+    assert gateway.texts == []
+
+
+def test_directory_batch_exact_file_set_gain_invalidates_old_approval(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-gain.sqlite3"
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    gained = tmp_path / "gained.md"
+    first.write_text("first", encoding="utf-8")
+    second.write_text("second", encoding="utf-8")
+    gained.write_text("gained", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    original = service.prepare_gemini_directory_batch((first, second))
+    first_id = service.queue(first, batch_id=original.batch_id)
+
+    assert service.approve_gemini_directory_batch(original.batch_id) is True
+    service.prepare_gemini_directory_batch((first, second, gained))
+
+    assert service.batch_approval_is_valid(first_id) is False
+
+
+def test_directory_batch_exact_file_set_removal_invalidates_old_approval(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-removal.sqlite3"
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("first", encoding="utf-8")
+    second.write_text("second", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    original = service.prepare_gemini_directory_batch((first, second))
+    first_id = service.queue(first, batch_id=original.batch_id)
+
+    assert service.approve_gemini_directory_batch(original.batch_id) is True
+    service.prepare_gemini_directory_batch((first,))
+
+    assert service.batch_approval_is_valid(first_id) is False
+
+
+def test_directory_batch_approval_is_stale_after_index_version_change(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-index.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="sha256:gemini",
+        context_length=2_048,
+        dimensions=768,
+    )
+    original = IndexingService(
+        repository,
+        extractor=MutableExtractor(
+            extraction(source, marker="index document", file_hash="unused")
+        ),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=profile,
+        index_version="gemini-index-v1",
+        cloud_provider="gemini",
+    )
+    estimate = original.prepare_gemini_directory_batch((source,))
+    job_id = original.queue(source, batch_id=estimate.batch_id)
+
+    assert original.approve_gemini_directory_batch(estimate.batch_id) is True
+    assert original.batch_approval_is_valid(job_id) is True
+
+    changed = IndexingService(
+        repository,
+        extractor=MutableExtractor(
+            extraction(source, marker="index document", file_hash="unused")
+        ),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=profile,
+        index_version="gemini-index-v2",
+        cloud_provider="gemini",
+        recover_on_startup=False,
+    )
+
+    assert changed.batch_approval_is_valid(job_id) is False
+
+
+def test_directory_batch_approval_is_stale_after_estimate_change(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-pricing-recheck.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=MutableExtractor(
+            extraction(source, marker="pricing document", file_hash="unused")
+        ),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    estimate = service.prepare_gemini_directory_batch((source,))
+    job_id = service.queue(source, batch_id=estimate.batch_id)
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+
+    repository.create_gemini_directory_batch_approval(
+        batch_id=estimate.batch_id,
+        provider="gemini",
+        model_digest="sha256:gemini",
+        index_version=service._index_version,
+        source_digest=estimate.approved_source_digest,
+        file_count=estimate.file_count,
+        pricing_version="gemini-config-v2",
+        estimate_usd_expected="9.999999",
+        estimate_usd_minimum="4.999999",
+        estimate_usd_maximum="19.999998",
+        approved=True,
+        file_paths=(str(source.resolve()),),
+        embedding_tokens=estimate.embedding_tokens,
+        candidate_input_tokens=estimate.candidate_input_tokens,
+        decision_input_tokens=estimate.decision_input_tokens,
+        expected_output_tokens=estimate.expected_output_tokens,
+        chunk_count=estimate.chunk_count,
+        vision_input_tokens=estimate.vision_input_tokens,
+        vision_output_tokens=estimate.vision_output_tokens,
+    )
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is False
+    assert service.batch_approval_is_valid(job_id) is False

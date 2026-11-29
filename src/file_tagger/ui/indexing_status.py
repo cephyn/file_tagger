@@ -187,7 +187,12 @@ class IndexingStatus(QWidget):
             return
         raise ModernIndexingUnavailable("Modern indexing is not available.")
 
-    def start_many(self, file_paths: Iterable[str | Path]) -> None:
+    def start_many(
+        self,
+        file_paths: Iterable[str | Path],
+        *,
+        batch_id: str | None = None,
+    ) -> None:
         paths = [
             str(path)
             for path in file_paths
@@ -203,9 +208,24 @@ class IndexingStatus(QWidget):
         queue_one = getattr(active_service, "queue", None)
         job_ids: tuple[int | None, ...]
         if callable(queue_many):
-            job_ids = tuple(int(job_id) for job_id in queue_many(paths))
+            try:
+                job_ids = tuple(
+                    int(job_id)
+                    for job_id in queue_many(paths, batch_id=batch_id)
+                )
+            except TypeError:
+                job_ids = tuple(int(job_id) for job_id in queue_many(paths))
         elif callable(queue_one):
-            job_ids = tuple(int(queue_one(path)) for path in paths)
+            queued_ids: list[int] = []
+            for path in paths:
+                if batch_id is not None:
+                    try:
+                        queued_ids.append(int(queue_one(path, batch_id=batch_id)))
+                    except TypeError:
+                        queued_ids.append(int(queue_one(path)))
+                else:
+                    queued_ids.append(int(queue_one(path)))
+            job_ids = tuple(queued_ids)
         else:
             job_ids = (None,) * len(paths)
         for job_id, path in zip(job_ids, paths, strict=True):
@@ -368,8 +388,21 @@ class IndexingStatus(QWidget):
         if status == "awaiting_confirmation":
             self._cost_confirmation_pending = True
             active_service = self._active_service
-            estimate_method = getattr(active_service, "cloud_cost_estimate", None)
             job_id = getattr(result, "job_id", self._job_id)
+            batch_valid_method = getattr(
+                active_service,
+                "batch_approval_is_valid",
+                None,
+            )
+            if (
+                job_id is not None
+                and callable(batch_valid_method)
+                and batch_valid_method(job_id)
+            ):
+                self._cost_confirmation_pending = False
+                self._resume_after_confirmation_job_id = job_id
+                return
+            estimate_method = getattr(active_service, "cloud_cost_estimate", None)
             estimate = (
                 estimate_method(job_id)
                 if callable(estimate_method) and job_id is not None

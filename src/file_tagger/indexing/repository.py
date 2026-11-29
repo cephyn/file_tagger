@@ -50,6 +50,7 @@ class JobState:
     retry_count: int
     revision: int | None
     failure: dict[str, Any] | None
+    batch_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,14 +103,25 @@ class IndexingRepository:
     def heartbeat_interval(self) -> float:
         return min(30.0, max(0.01, self._lease_duration.total_seconds() / 3))
 
-    def queue(self, file_path: str | Path, *, job_type: str = "index") -> int:
-        return self.queue_many((file_path,), job_type=job_type)[0]
+    def queue(
+        self,
+        file_path: str | Path,
+        *,
+        job_type: str = "index",
+        batch_id: str | None = None,
+    ) -> int:
+        return self.queue_many(
+            (file_path,),
+            job_type=job_type,
+            batch_id=batch_id,
+        )[0]
 
     def queue_many(
         self,
         file_paths: Iterable[str | Path],
         *,
         job_type: str = "index",
+        batch_id: str | None = None,
     ) -> tuple[int, ...]:
         with self._session_factory.begin() as session:
             job_ids: list[int] = []
@@ -130,6 +142,7 @@ class IndexingRepository:
                     file.mime_type = self._mime_type(canonical_path)
                 job = IndexJob(
                     file_id=file.id,
+                    batch_id=batch_id,
                     job_type=job_type,
                     status="queued",
                     total_count=0,
@@ -578,6 +591,13 @@ class IndexingRepository:
         approved: bool = False,
         file_paths: Sequence[str] | None = None,
         file_set: Sequence[str] | None = None,
+        embedding_tokens: int = 0,
+        candidate_input_tokens: int = 0,
+        decision_input_tokens: int = 0,
+        expected_output_tokens: int = 0,
+        chunk_count: int = 0,
+        vision_input_tokens: int = 0,
+        vision_output_tokens: int = 0,
     ) -> GeminiDirectoryBatchApproval:
         canonical_paths = tuple(
             sorted(
@@ -596,6 +616,13 @@ class IndexingRepository:
             )
             existing_identity = None
             if existing is not None:
+                existing_payload: dict[str, Any] = {}
+                try:
+                    parsed_payload = json.loads(existing.record_json)
+                    if isinstance(parsed_payload, dict):
+                        existing_payload = parsed_payload
+                except (json.JSONDecodeError, TypeError):
+                    existing_payload = {}
                 existing_identity = (
                     existing.provider,
                     existing.model_digest,
@@ -613,6 +640,13 @@ class IndexingRepository:
                         Decimal("0.000001")
                     ),
                     tuple(existing.file_paths),
+                    int(existing_payload.get("embedding_tokens", 0)),
+                    int(existing_payload.get("candidate_input_tokens", 0)),
+                    int(existing_payload.get("decision_input_tokens", 0)),
+                    int(existing_payload.get("expected_output_tokens", 0)),
+                    int(existing_payload.get("chunk_count", 0)),
+                    int(existing_payload.get("vision_input_tokens", 0)),
+                    int(existing_payload.get("vision_output_tokens", 0)),
                 )
             identity = (
                 provider,
@@ -625,6 +659,13 @@ class IndexingRepository:
                 Decimal(str(estimate_usd_minimum)).quantize(Decimal("0.000001")),
                 Decimal(str(estimate_usd_maximum)).quantize(Decimal("0.000001")),
                 canonical_paths,
+                embedding_tokens,
+                candidate_input_tokens,
+                decision_input_tokens,
+                expected_output_tokens,
+                chunk_count,
+                vision_input_tokens,
+                vision_output_tokens,
             )
             approved_value = bool(approved) if existing_identity == identity else False
             created_at = existing.created_at if existing is not None else now
@@ -652,6 +693,13 @@ class IndexingRepository:
                         Decimal("0.000001")
                     )
                 ),
+                "embedding_tokens": embedding_tokens,
+                "candidate_input_tokens": candidate_input_tokens,
+                "decision_input_tokens": decision_input_tokens,
+                "expected_output_tokens": expected_output_tokens,
+                "chunk_count": chunk_count,
+                "vision_input_tokens": vision_input_tokens,
+                "vision_output_tokens": vision_output_tokens,
                 "file_paths": list(canonical_paths),
                 "approved_at": (
                     now.isoformat()
@@ -1213,6 +1261,7 @@ class IndexingRepository:
             retry_count=job.retry_count,
             revision=revision,
             failure=dict(job.failure) if job.failure else None,
+            batch_id=job.batch_id,
         )
 
     @staticmethod

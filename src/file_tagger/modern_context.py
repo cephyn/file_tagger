@@ -933,14 +933,41 @@ class ModernRuntime:
             )
         return tuple(service.reindex(file_path) for file_path in file_paths)
 
-    def queue(self, file_path: str | Path) -> int:
-        return self._require_indexing_service().queue(file_path)
+    def queue(self, file_path: str | Path, *, batch_id: str | None = None) -> int:
+        return self._require_indexing_service().queue(
+            file_path,
+            batch_id=batch_id,
+        )
 
     def queue_many(
         self,
         file_paths: Iterable[str | Path],
+        *,
+        batch_id: str | None = None,
     ) -> tuple[int, ...]:
-        return self._require_indexing_service().queue_many(file_paths)
+        return self._require_indexing_service().queue_many(
+            file_paths,
+            batch_id=batch_id,
+        )
+
+    def prepare_gemini_directory_batch(
+        self,
+        file_paths: Iterable[str | Path],
+    ) -> Any:
+        return self._require_indexing_service().prepare_gemini_directory_batch(
+            file_paths
+        )
+
+    def approve_gemini_directory_batch(self, batch_id: str) -> bool:
+        return self._require_indexing_service().approve_gemini_directory_batch(
+            batch_id
+        )
+
+    def batch_approval_is_valid(self, job_id: int) -> bool:
+        return self._require_indexing_service().batch_approval_is_valid(job_id)
+
+    def confirm_gemini_directory_batch(self, batch_id: str) -> bool:
+        return self.approve_gemini_directory_batch(batch_id)
 
     def resume(
         self,
