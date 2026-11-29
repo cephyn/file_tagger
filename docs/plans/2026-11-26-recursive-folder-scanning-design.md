@@ -6,14 +6,20 @@
 
 ## Goal
 
-When the user runs **Scan Directory**, File Tagger will find untagged files in
-the selected directory and every visible nested subdirectory. The existing
-untagged-file dialog and tag-application behavior will remain unchanged.
+When the user runs **Scan Directory**, File Tagger asks whether to include
+subfolders. The option is checked by default, so the normal behavior finds
+untagged files in the selected directory and every visible nested subdirectory.
+Turning it off limits discovery to the selected directory only. The existing
+untagged-file dialog and tag-application behavior remain unchanged.
 
 ## Confirmed Product Decisions
 
 - Recursive traversal starts at the directory currently shown in the file
-  explorer and includes all descendant directories.
+  explorer and includes all descendant directories when the checked
+  **Include subfolders** option is enabled.
+- Top-level-only traversal is selected by clearing **Include subfolders** and
+  excludes all nested directories.
+- The **Include subfolders** option defaults to checked/recursive behavior.
 - Dot-prefixed hidden directories and files are skipped.
 - Hidden Windows entries are also skipped where the platform exposes the hidden
   file attribute.
@@ -38,15 +44,19 @@ untagged-file dialog and tag-application behavior will remain unchanged.
 
 Add a testable file-enumeration helper in a utility module or the file-tagging
 module. The helper returns an iterator of visible, regular files below one root
-directory.
+directory. It accepts a `recursive` option whose default remains `True`.
 
-The existing `ScanThread` will replace its top-level `os.scandir` block with
-calls to this helper. The helper will:
+The directory-options dialog will present an **Include subfolders** checkbox
+and pass its selected value to the existing worker. The existing `ScanThread`
+will replace its top-level `os.scandir` block with calls to this helper. The
+helper will:
 
 - Use `os.walk(..., followlinks=False)`.
 - Prune dot-prefixed directories and Windows hidden directories before descent.
 - Skip dot-prefixed files and Windows hidden files.
 - Skip symbolic-file links.
+- Skip all nested directories when `recursive=False`, while retaining root-level
+  files.
 - Stop yielding files when a caller-provided cancellation predicate becomes true.
 - Raise directory-enumeration errors so the worker emits the existing
   `scan_error` signal.
@@ -75,8 +85,12 @@ even though the list will continue to display file names and tooltips.
 
 ## Testing
 
-Focused automated tests will cover:
+Focused automated tests cover:
 
+- The options dialog defaulting to recursive and allowing top-level-only
+  selection.
+- Worker and manager propagation of the selected traversal mode.
+- Top-level-only discovery excluding nested files.
 - Discovery of root-level and nested files.
 - Pruning dot-prefixed hidden directories.
 - Skipping dot-prefixed hidden files.

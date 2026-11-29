@@ -164,6 +164,11 @@ RAG chat is outside this file-index preflight and is handled separately.
 
 ### Directory scan auto-tagging
 
+When you choose **Scan Directory**, File Tagger asks whether to include
+subfolders. **Include subfolders** is checked by default, preserving recursive
+scanning of the selected directory and its nested folders. Turn the option off
+to scan only the selected directory and exclude nested folders.
+
 Directory scans prepare a local preflight for every eligible untagged file.
 For Gemini, the preflight shows one aggregate tag-analysis estimate before any
 candidate or decision calls begin. Canceling leaves the scan stopped and makes
