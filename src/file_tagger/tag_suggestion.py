@@ -10,10 +10,11 @@ from hashlib import sha256
 import mimetypes
 import os
 import random
+from collections.abc import Sequence
 from typing import Any, Protocol
 from pathlib import Path
 
-from .domain.contracts import ModelProfile
+from .domain.contracts import ModelProfile, TagDecision
 from .infrastructure.app_paths import AppPaths
 from .infrastructure.database import (
     create_session_factory,
@@ -32,7 +33,14 @@ from .tagging.candidate_service import CandidateService
 from .extraction.docling_adapter import extract_document
 from .domain.errors import (
     CloudCostConfirmationRequiredError,
+    DirectoryScanSourceChangedError,
     GeminiUnavailableError,
+)
+from .cost_estimator import estimate_tag_analysis_cost
+from .tagging.directory_scan import (
+    DirectoryScanFile,
+    DirectoryScanPreflight,
+    DirectoryScanResult,
 )
 from .adapters.ollama.gateway import OllamaGateway
 from .adapters.gemini.gateway import GEMINI_EMBEDDING_MODEL
@@ -208,6 +216,7 @@ class TagSuggester:
                 "extraction_version": TAG_SUGGESTION_EXTRACTION_VERSION,
                 "file_path": canonical_path,
                 "force_refresh": force_refresh,
+                "cost_confirmed": cost_confirmed,
             }
             if isinstance(self._candidate_service, CandidateService):
                 recommend_kwargs["existing_tags"] = _existing_tag_names(
@@ -375,6 +384,81 @@ class TagSuggester:
             if cache_session is not None:
                 cache_session.close()
             search_session.close()
+
+    def prepare_directory_scan(
+        self,
+        file_paths: Sequence[str],
+    ) -> DirectoryScanPreflight:
+        provider = _runtime_provider(self.modern_runtime)
+        if provider is None:
+            get_provider = getattr(self.config, "get_ai_provider", None)
+            if callable(get_provider):
+                try:
+                    configured_provider = get_provider()
+                except Exception:
+                    configured_provider = None
+                if configured_provider in ("ollama", "gemini"):
+                    provider = configured_provider
+        if provider not in ("ollama", "gemini"):
+            provider = "ollama"
+
+        scan_files: list[DirectoryScanFile] = []
+        for file_path in file_paths:
+            canonical_path = _canonical_path(file_path)
+            stat = os.stat(canonical_path)
+            document_state = _document_state(canonical_path)
+            scan_files.append(
+                DirectoryScanFile(
+                    path=canonical_path,
+                    document_state=document_state,
+                    file_hash=_file_hash(canonical_path),
+                    size=stat.st_size,
+                    modified_ns=stat.st_mtime_ns,
+                )
+            )
+
+        estimate = estimate_tag_analysis_cost(
+            tuple(scan_file.document_state for scan_file in scan_files),
+            provider,
+        )
+        return DirectoryScanPreflight(
+            files=tuple(scan_files),
+            provider=provider,
+            estimate=estimate,
+        )
+
+    def recommend_preflight_tags(
+        self,
+        preflight: DirectoryScanPreflight,
+        *,
+        force_refresh: bool = False,
+        cost_confirmed: bool = False,
+    ) -> DirectoryScanResult:
+        file_decisions: dict[str, tuple[TagDecision, ...]] = {}
+        for scan_file in preflight.files:
+            try:
+                stat = os.stat(scan_file.path)
+            except OSError as exc:
+                raise DirectoryScanSourceChangedError(scan_file.path) from exc
+            if (
+                stat.st_size != scan_file.size
+                or stat.st_mtime_ns != scan_file.modified_ns
+                or _file_hash(scan_file.path) != scan_file.file_hash
+            ):
+                raise DirectoryScanSourceChangedError(scan_file.path)
+
+            try:
+                recommendations = self.recommend_tags_for_file(
+                    scan_file.path,
+                    force_refresh=force_refresh,
+                    cost_confirmed=cost_confirmed,
+                )
+            except CloudCostConfirmationRequiredError:
+                if preflight.provider == "gemini" and not cost_confirmed:
+                    raise CloudCostConfirmationRequiredError(preflight.estimate)
+                raise
+            file_decisions[scan_file.path] = recommendations.decisions
+        return DirectoryScanResult(file_decisions=file_decisions)
 
     def suggest_tags_for_file(
         self,

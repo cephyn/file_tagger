@@ -43,6 +43,16 @@ class CloudCostConfirmationRequiredError(FileTaggerError):
         self.estimate = estimate
 
 
+class DirectoryScanSourceChangedError(FileTaggerError):
+    """Raised when a directory-scan source changed after local preflight."""
+
+    def __init__(self, file_path: str) -> None:
+        super().__init__(
+            f"Directory-scan source changed after preflight: {file_path}"
+        )
+        self.file_path = file_path
+
+
 class ModelMissingError(FileTaggerError):
     """Raised when a required Ollama model is not installed."""
 

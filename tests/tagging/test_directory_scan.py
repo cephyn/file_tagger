@@ -1,4 +1,15 @@
+from types import SimpleNamespace
+
+import pytest
+
+from file_tagger.cost_estimator import estimate_cloud_cost
 from file_tagger.domain.contracts import TagDecision
+from file_tagger.domain.errors import (
+    CloudCostConfirmationRequiredError,
+    DirectoryScanSourceChangedError,
+)
+from file_tagger.tag_suggestion import TagSuggester
+from file_tagger.tagging.cache import CachedTagRecommendations
 from file_tagger.tagging.directory_scan import (
     DirectoryScanResult,
     partition_directory_decisions,
@@ -46,3 +57,127 @@ def test_partition_never_auto_applies_below_threshold() -> None:
 
     assert auto_apply == {}
     assert [item.tag for item in manual_review["file.txt"]] == ["tax"]
+
+
+class FakeCandidateService:
+    def __init__(self, *, cache_hit: bool) -> None:
+        self.cache_hit = cache_hit
+        self.calls: list[dict[str, object]] = []
+
+    def recommend(
+        self,
+        document_state: str,
+        **kwargs: object,
+    ) -> CachedTagRecommendations:
+        self.calls.append({"document_state": document_state, **kwargs})
+        if self.cache_hit:
+            return CachedTagRecommendations(
+                file_path=str(kwargs.get("file_path")),
+                file_hash=str(kwargs.get("file_hash")),
+                document_state_digest="state",
+                candidate_model_digest="candidate",
+                decision_model_digest="decision",
+                decisions=(
+                    TagDecision(tag="tax", decision="accept", confidence=0.95),
+                ),
+            )
+        raise CloudCostConfirmationRequiredError(
+            estimate_cloud_cost((), document_state, provider="gemini")
+        )
+
+
+def test_prepare_gemini_directory_scan_makes_no_provider_calls(tmp_path) -> None:
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("first document", encoding="utf-8")
+    second.write_text("second document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=False)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+
+    preflight = suggester.prepare_directory_scan((str(first), str(second)))
+
+    assert preflight.provider == "gemini"
+    assert preflight.estimate.requires_confirmation is True
+    assert candidate_service.calls == []
+
+
+def test_gemini_preflight_rejects_unconfirmed_cache_miss(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=False)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+
+    with pytest.raises(CloudCostConfirmationRequiredError) as exc_info:
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=False,
+        )
+
+    assert exc_info.value.estimate is preflight.estimate
+    assert candidate_service.calls
+
+
+def test_gemini_preflight_uses_cached_recommendations_without_cloud_confirmation(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=True)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+
+    result = suggester.recommend_preflight_tags(
+        preflight,
+        cost_confirmed=False,
+    )
+
+    assert [item.tag for item in result.file_decisions[str(source.resolve())]] == ["tax"]
+    assert candidate_service.calls
+
+
+def test_ollama_preflight_does_not_require_confirmation(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="ollama"),
+    )
+
+    preflight = suggester.prepare_directory_scan((str(source),))
+
+    assert preflight.provider == "ollama"
+    assert preflight.estimate.requires_confirmation is False
+
+
+def test_directory_preflight_rejects_changed_source_before_analysis(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=True)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+    source.write_text("source document changed", encoding="utf-8")
+
+    with pytest.raises(DirectoryScanSourceChangedError):
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=True,
+        )
+
+    assert candidate_service.calls == []
