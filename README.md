@@ -73,6 +73,13 @@ different provider/profile. File Tagger queues the affected files for reindexing
 before the new embeddings are used, preventing Ollama and Gemini vectors from
 being mixed.
 
+## OCR
+
+PDF OCR uses the locked RapidOCR/ONNX Runtime dependencies. The source launcher
+and packaging setup install and collect these dependencies, so low-text or
+scanned PDFs can use the local OCR fallback without requiring a separate OCR
+installation.
+
 ## Password recovery
 
 Use **Forgot password** on the login screen to recover access with the recovery

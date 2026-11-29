@@ -32,6 +32,8 @@ required_packages = (
     "docling",
     "docling_parse",
     "pypdfium2",
+    "rapidocr",
+    "onnxruntime",
     "latex2mathml",
 )
 

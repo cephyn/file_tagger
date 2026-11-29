@@ -50,7 +50,17 @@ def test_pdf_extraction_uses_docling_format_pdf_extra() -> None:
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     dependencies = project["dependencies"]
 
-    assert "docling-slim[format-pdf]==2.152.0" in dependencies
+    assert (
+        "docling-slim[format-pdf,feat-ocr-rapidocr-onnx]==2.152.0"
+        in dependencies
+    )
+
+
+def test_runtime_installs_docling_ocr_engine() -> None:
+    from importlib.util import find_spec
+
+    assert find_spec("rapidocr") is not None
+    assert find_spec("onnxruntime") is not None
 
 
 def test_runtime_source_has_no_cloud_or_competing_model_stacks() -> None:

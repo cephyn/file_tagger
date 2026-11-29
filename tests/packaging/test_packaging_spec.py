@@ -17,6 +17,8 @@ def test_packaging_spec_collects_required_packages_and_fails_closed() -> None:
     assert '"docling"' in spec
     assert '"docling_parse"' in spec
     assert '"pypdfium2"' in spec
+    assert '"rapidocr"' in spec
+    assert '"onnxruntime"' in spec
     assert '"latex2mathml"' in spec
     assert '    "alembic",\n' in spec
     assert '    "sqlalchemy",\n' in spec
