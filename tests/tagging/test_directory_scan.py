@@ -258,6 +258,30 @@ def test_prepare_gemini_directory_scan_estimates_real_supported_document_chunks(
     assert all(preflight.chunks_by_file[path] for path in preflight.chunks_by_file)
 
 
+def test_large_plain_text_preflight_chunks_full_file_not_state_sample(tmp_path) -> None:
+    source = tmp_path / "large.txt"
+    content = ("full plain-text line " * 3000).strip()
+    source.write_text(content, encoding="utf-8")
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="gemini"),
+    )
+
+    preflight = suggester.prepare_directory_scan((str(source),))
+    chunks = preflight.chunks_by_file[str(source.resolve())]
+    chunk_text = "".join(
+        chunk.text
+        for chunk in chunks
+    )
+
+    assert len(content) > tag_suggestion.MAX_DOCUMENT_STATE_SAMPLE_BYTES
+    assert len(chunk_text) > tag_suggestion.MAX_DOCUMENT_STATE_SAMPLE_BYTES
+    assert len(chunk_text) >= len(content)
+    assert len(preflight.files[0].document_state.encode("utf-8")) <= (
+        tag_suggestion.MAX_DOCUMENT_STATE_SAMPLE_BYTES
+    )
+
+
 def test_gemini_preflight_rejects_unconfirmed_cache_miss(tmp_path) -> None:
     source = tmp_path / "source.txt"
     source.write_text("source document", encoding="utf-8")

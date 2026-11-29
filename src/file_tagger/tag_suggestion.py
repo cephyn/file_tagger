@@ -123,6 +123,19 @@ def _canonical_path(file_path: str) -> str:
     return os.path.normpath(str(Path(file_path).expanduser().resolve()))
 
 
+def _read_plain_text(
+    file_path: str,
+    *,
+    byte_limit: int | None = None,
+) -> str:
+    try:
+        with open(file_path, "rb") as source:
+            raw = source.read(byte_limit)
+        return raw.decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
 def _modern_file_tags(file_obj: File) -> list[Tag]:
     tags: list[Tag] = []
     for item in file_obj.tags:
@@ -134,20 +147,25 @@ def _modern_file_tags(file_obj: File) -> list[Tag]:
 
 def _document_state_and_chunks(
     file_path: str,
+    *,
+    build_chunks: bool = True,
 ) -> tuple[str, tuple[DocumentChunk, ...]]:
     mime_type, _ = mimetypes.guess_type(file_path)
     stat = os.stat(file_path)
     content = ""
     if _is_plain_text_mime(mime_type):
-        try:
-            with open(file_path, "rb") as source:
-                sample = source.read(MAX_DOCUMENT_STATE_SAMPLE_BYTES)
-            content = sample.decode("utf-8", errors="replace").strip()
-        except OSError:
-            pass
+        content = _read_plain_text(
+            file_path,
+            byte_limit=MAX_DOCUMENT_STATE_SAMPLE_BYTES,
+        )
+        chunk_content = (
+            _read_plain_text(file_path)
+            if build_chunks
+            else ""
+        )
         pages = (
-            (SimpleNamespace(number=1, markdown=content),)
-            if content
+            (SimpleNamespace(number=1, markdown=chunk_content),)
+            if build_chunks and chunk_content
             else ()
         )
     else:
@@ -177,6 +195,8 @@ def _document_state_and_chunks(
             pages = (SimpleNamespace(number=1, markdown=content),)
         else:
             pages = ()
+        if not build_chunks:
+            pages = ()
     state = (
         f"Filename: {os.path.basename(file_path)}\n"
         f"Type: {mime_type or 'application/octet-stream'}\n"
@@ -190,7 +210,10 @@ def _document_state_and_chunks(
 
 
 def _document_state(file_path: str) -> str:
-    document_state, _ = _document_state_and_chunks(file_path)
+    document_state, _ = _document_state_and_chunks(
+        file_path,
+        build_chunks=False,
+    )
     return document_state
 
 
