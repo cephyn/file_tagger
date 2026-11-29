@@ -336,32 +336,7 @@ class IndexingService:
                 if canonical_job_path in canonical_approval_paths:
                     return approval
             return None
-
-        approvals = self._repository.list_gemini_directory_batch_approvals()
-        approval = next(
-            (
-                candidate
-                for candidate in approvals
-                if canonical_job_path in tuple(
-                    str(Path(path).expanduser().resolve())
-                    for path in candidate.file_paths
-                )
-            ),
-            None,
-        )
-        if approval is None:
-            approval = next(
-                (
-                    candidate
-                    for candidate in self._prepared_gemini_batches.values()
-                    if canonical_job_path in tuple(
-                        str(Path(path).expanduser().resolve())
-                        for path in candidate.file_paths
-                    )
-                ),
-                None,
-            )
-        return approval
+        return None
 
     def cloud_cost_estimate(self, job_id: int) -> CloudCostEstimate | None:
         if self._cloud_provider != "gemini":

@@ -1354,6 +1354,36 @@ def test_directory_batch_rejects_unrelated_file_with_valid_batch_id(
     assert service.batch_approval_is_valid(unrelated_id) is False
 
 
+def test_directory_batch_does_not_auto_confirm_unbatched_member(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "batch-unbatched-member.sqlite3"
+    member = tmp_path / "member.md"
+    member.write_text("member", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=IdenticalExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="gemini-embedding-2",
+            digest="sha256:gemini",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="gemini",
+    )
+    estimate = service.prepare_gemini_directory_batch((member,))
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+    unbatched_id = service.queue(member)
+
+    assert service.batch_approval_is_valid(unbatched_id) is False
+    assert service.resume(unbatched_id).status == "awaiting_confirmation"
+
+
 def test_directory_batch_rejects_unknown_batch_id_for_member(
     tmp_path: Path,
 ) -> None:
@@ -1408,7 +1438,7 @@ def test_directory_batch_approval_is_stale_after_profile_change(
         cloud_provider="gemini",
     )
     estimate = service.prepare_gemini_directory_batch((source,))
-    job_id = service.queue(source)
+    job_id = service.queue(source, batch_id=estimate.batch_id)
 
     assert service.approve_gemini_directory_batch(estimate.batch_id) is True
     assert service.batch_approval_is_valid(job_id) is True
@@ -1459,7 +1489,7 @@ def test_directory_batch_approval_is_stale_after_source_change(
         cloud_provider="gemini",
     )
     estimate = service.prepare_gemini_directory_batch((source,))
-    job_id = service.queue(source)
+    job_id = service.queue(source, batch_id=estimate.batch_id)
 
     assert service.approve_gemini_directory_batch(estimate.batch_id) is True
     assert service.batch_approval_is_valid(job_id) is True
@@ -1491,7 +1521,7 @@ def test_directory_batch_cancel_leaves_approval_unapproved(tmp_path: Path) -> No
         cloud_provider="gemini",
     )
     estimate = service.prepare_gemini_directory_batch((source,))
-    job_id = service.queue(source)
+    job_id = service.queue(source, batch_id=estimate.batch_id)
 
     service.cancel(job_id)
 
@@ -1524,7 +1554,7 @@ def test_directory_batch_provider_mismatch_rejects_approval(
         cloud_provider="gemini",
     )
     estimate = gemini.prepare_gemini_directory_batch((source,))
-    job_id = gemini.queue(source)
+    job_id = gemini.queue(source, batch_id=estimate.batch_id)
 
     assert gemini.approve_gemini_directory_batch(estimate.batch_id) is True
 
