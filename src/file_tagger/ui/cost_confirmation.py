@@ -22,7 +22,16 @@ class CloudCostConfirmationDialog(QDialog):
         self.setMinimumWidth(520)
 
         layout = QVBoxLayout(self)
-        self.title_label = QLabel("Estimated Gemini cost")
+        is_directory_tag_analysis = (
+            estimate.chunk_count == 0
+            and estimate.embedding_tokens == 0
+            and estimate.provider == "gemini"
+        )
+        self.title_label = QLabel(
+            "Estimated Gemini directory tag analysis cost"
+            if is_directory_tag_analysis
+            else "Estimated Gemini cost"
+        )
         self.title_label.setObjectName("cloud_cost_title")
         layout.addWidget(self.title_label)
 

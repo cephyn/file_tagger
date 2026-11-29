@@ -15,6 +15,9 @@ from file_tagger.file_tag_manager import FileTagManager, hide_scan_progress
 from file_tagger.persistence.models import File, Tag
 from file_tagger.tag_suggestion import TagSuggester
 from file_tagger.utils import is_hidden_path, iter_visible_files
+from file_tagger.cost_estimator import estimate_tag_analysis_cost
+from file_tagger.tagging.directory_scan import DirectoryScanPreflight
+from file_tagger.ui.directory_scan import DirectoryScanWorker
 
 
 def test_iter_visible_files_includes_root_and_nested_files(tmp_path: Path) -> None:
@@ -447,3 +450,59 @@ def test_scan_result_uses_captured_thread_not_replaced_manager_thread(
         timeout=5000,
     )
     assert str(nested_file.resolve()) in captured["files"]
+
+
+def test_directory_preflight_accept_starts_approved_analysis(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    preflight = DirectoryScanPreflight(
+        files=(),
+        provider="gemini",
+        estimate=estimate_tag_analysis_cost(("x" * 400,), provider="gemini"),
+    )
+    continued = []
+    monkeypatch.setattr(
+        manager,
+        "_continue_directory_scan",
+        lambda received: continued.append(received),
+    )
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.CloudCostConfirmationDialog.exec",
+        lambda self: QDialog.DialogCode.Accepted,
+    )
+
+    manager.prepare_directory_scan(preflight)
+
+    assert continued == [preflight]
+
+
+def test_directory_preflight_cancel_does_not_start_analysis(
+    qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = FileTagManager.__new__(FileTagManager)
+    QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    preflight = DirectoryScanPreflight(
+        files=(),
+        provider="gemini",
+        estimate=estimate_tag_analysis_cost(("x" * 400,), provider="gemini"),
+    )
+    continued = []
+    monkeypatch.setattr(
+        manager,
+        "_continue_directory_scan",
+        lambda received: continued.append(received),
+    )
+    monkeypatch.setattr(
+        "file_tagger.file_tag_manager.CloudCostConfirmationDialog.exec",
+        lambda self: QDialog.DialogCode.Rejected,
+    )
+
+    manager.prepare_directory_scan(preflight)
+
+    assert continued == []

@@ -46,9 +46,11 @@ from .persistence.models import File, FileTag, Tag
 from .ollama.readiness import ReadinessReport
 from .password_management import PasswordManagementDialog
 from .tag_suggestion import TagSuggestionDialog
+from .tagging.directory_scan import DirectoryScanPreflight, DirectoryScanResult
 from .ui.content_search import ContentSearchWorker
 from .ui.contextual_search import ContextualSearchDialog
 from .ui.cost_confirmation import CloudCostConfirmationDialog
+from .ui.directory_scan import DirectoryScanWorker
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
@@ -2149,98 +2151,6 @@ class FileTagManager(QMainWindow):
             )
             return
 
-        # Import threading here to avoid circular imports
-        from PySide6.QtCore import QThread, Signal
-
-        class ScanThread(QThread):
-            """Thread to scan directory for untagged files without blocking UI."""
-
-            scan_progress = Signal(int, int)  # files_processed, total_files
-            scan_finished = Signal(
-                dict
-            )  # dictionary mapping file paths to tag suggestions
-            scan_error = Signal(str)  # error message
-
-            def __init__(self, directory, db_session, config, modern_runtime):
-                super().__init__()
-                self.directory = directory
-                self.db_session = db_session
-                self.config = config
-                self.modern_runtime = modern_runtime
-                self.stop_requested = False
-
-            def run(self):
-                scan_session = None
-                owns_scan_session = False
-                try:
-                    bind = None
-                    get_bind = getattr(self.db_session, "get_bind", None)
-                    if callable(get_bind):
-                        bind = get_bind()
-                    if bind is None:
-                        bind = getattr(self.db_session, "bind", None)
-
-                    if bind is not None:
-                        scan_session = sessionmaker(bind=bind)()
-                        owns_scan_session = True
-                    else:
-                        scan_session = self.db_session
-
-                    files = list(iter_visible_files(self.directory, should_stop=lambda: self.stop_requested))
-                    if self.stop_requested:
-                        return
-
-                    # Initialize progress
-                    total_files = len(files)
-                    if total_files == 0:
-                        if self.stop_requested:
-                            return
-                        self.scan_finished.emit({})
-                        return
-
-                    # Check which files are not in database or have no tags
-                    # and generate suggestions for each file
-                    from .tag_suggestion import TagSuggester
-
-                    tag_suggester = TagSuggester(
-                        self.config,
-                        modern_runtime=getattr(self, "modern_runtime", None),
-                    )
-
-                    untagged_files = {}
-                    for idx, file_path in enumerate(files):
-                        if self.stop_requested:
-                            return
-
-                        canonical_path = os.path.normpath(
-                            str(Path(file_path).expanduser().resolve())
-                        )
-                        file_obj = (
-                            scan_session.query(File)
-                            .filter_by(canonical_path=canonical_path)
-                            .first()
-                        )
-                        if not file_obj or not file_obj.tags:
-                            # Get tag suggestions for this specific file
-                            suggestions = tag_suggester.suggest_tags_for_file(file_path)
-                            untagged_files[file_path] = suggestions
-
-                        # Emit progress
-                        self.scan_progress.emit(idx + 1, total_files)
-
-                    # Emit result with file-specific suggestions
-                    if self.stop_requested:
-                        return
-                    self.scan_finished.emit(untagged_files)
-
-                except Exception as e:
-                    if self.stop_requested:
-                        return
-                    self.scan_error.emit(str(e))
-                finally:
-                    if owns_scan_session and callable(getattr(scan_session, "close", None)):
-                        scan_session.close()
-
         # Create progress dialog
         progress = QProgressDialog(
             "Scanning directory for untagged files...", "Cancel", 0, 100, self
@@ -2248,13 +2158,16 @@ class FileTagManager(QMainWindow):
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
         progress.setValue(0)
+        self._directory_scan_progress = progress
+        self._directory_scan_directory = dir_path
 
         # Create and configure scan thread
-        scan_thread = ScanThread(
+        scan_thread = DirectoryScanWorker(
             dir_path,
             self.db_session,
             self.config,
             getattr(self, "modern_runtime", None),
+            sessionmaker_factory=sessionmaker,
         )
         self.scan_thread = scan_thread
 
@@ -2262,13 +2175,14 @@ class FileTagManager(QMainWindow):
         scan_thread.scan_progress.connect(
             lambda current, total: progress.setValue(int(current / total * 100))
         )
+        scan_thread.preflight_ready.connect(self.prepare_directory_scan)
         scan_thread.scan_finished.connect(
             lambda *_args: hide_scan_progress(progress)
         )
         scan_thread.scan_finished.connect(
-            lambda files: None
+            lambda result: None
             if scan_thread.stop_requested
-            else self.show_untagged_files_dialog(files, dir_path)
+            else self._show_directory_scan_result(result, dir_path)
         )
         scan_thread.scan_error.connect(
             lambda *_args: hide_scan_progress(progress)
@@ -2286,6 +2200,90 @@ class FileTagManager(QMainWindow):
 
         # Start the scan
         scan_thread.start()
+
+    def prepare_directory_scan(
+        self,
+        preflight: DirectoryScanPreflight,
+    ) -> None:
+        dialog = CloudCostConfirmationDialog(preflight.estimate, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            progress = getattr(self, "_directory_scan_progress", None)
+            if progress is not None:
+                hide_scan_progress(progress)
+            if hasattr(self, "_set_modern_index_status"):
+                self._set_modern_index_status(
+                    "Gemini directory analysis cancelled; no cloud calls were made."
+                )
+            return
+        self._continue_directory_scan(preflight)
+
+    def _continue_directory_scan(
+        self,
+        preflight: DirectoryScanPreflight,
+    ) -> None:
+        if hasattr(self, "_set_modern_index_status"):
+            self._set_modern_index_status(
+                "Gemini directory cost confirmed; starting tag analysis."
+            )
+        progress = getattr(self, "_directory_scan_progress", None)
+        directory_path = getattr(self, "_directory_scan_directory", "")
+        scan_thread = DirectoryScanWorker(
+            directory_path,
+            self.db_session,
+            self.config,
+            getattr(self, "modern_runtime", None),
+            preflight=preflight,
+            cost_confirmed=True,
+            sessionmaker_factory=sessionmaker,
+        )
+        if progress is not None:
+            scan_thread.scan_progress.connect(
+                lambda current, total: progress.setValue(
+                    int(current / total * 100)
+                )
+            )
+            scan_thread.scan_finished.connect(
+                lambda *_args: hide_scan_progress(progress)
+            )
+        scan_thread.scan_finished.connect(
+            lambda result: self._show_directory_scan_result(
+                result,
+                getattr(self, "_directory_scan_directory", ""),
+            )
+        )
+        scan_thread.scan_error.connect(
+            lambda error: QMessageBox.critical(
+                self,
+                "Scan Error",
+                f"Error scanning directory: {error}",
+            )
+        )
+        if progress is not None:
+            progress.canceled.connect(
+                lambda: setattr(scan_thread, "stop_requested", True)
+            )
+        self.scan_thread = scan_thread
+        scan_thread.start()
+
+    def _show_directory_scan_result(
+        self,
+        result: DirectoryScanResult,
+        directory_path: str,
+    ) -> None:
+        if not isinstance(result, DirectoryScanResult):
+            return
+        suggestions: dict[str, dict[str, float]] = {}
+        for file_path, decisions in result.file_decisions.items():
+            file_suggestions = {
+                decision.tag: decision.confidence
+                for decision in decisions
+                if decision.decision != "reject"
+            }
+            suggestions[file_path] = file_suggestions
+        self.show_untagged_files_dialog(
+            suggestions,
+            directory_path,
+        )
 
     def show_untagged_files_dialog(self, untagged_files, directory_path):
         """Show dialog with untagged files and provide options to tag them."""

@@ -1,6 +1,9 @@
 from PySide6.QtWidgets import QDialog
 
-from file_tagger.cost_estimator import estimate_cloud_cost
+from file_tagger.cost_estimator import (
+    estimate_cloud_cost,
+    estimate_tag_analysis_cost,
+)
 from file_tagger.indexing.chunker import DocumentChunk
 from file_tagger.ui.cost_confirmation import CloudCostConfirmationDialog
 
@@ -58,3 +61,27 @@ def test_dialog_cancel_does_not_emit_accept(qtbot) -> None:
     dialog.cancel_button.click()
 
     assert dialog.result() == QDialog.DialogCode.Rejected
+
+
+def test_dialog_identifies_directory_tag_analysis_estimate(qtbot) -> None:
+    estimate = estimate_tag_analysis_cost(
+        ("a" * 400, "b" * 400),
+        provider="gemini",
+    )
+    dialog = CloudCostConfirmationDialog(estimate)
+    qtbot.addWidget(dialog)
+
+    text = "\n".join(
+        label.text()
+        for label in (
+            dialog.title_label,
+            dialog.cost_label,
+            dialog.range_label,
+            dialog.token_label,
+            dialog.models_label,
+            dialog.assumptions_label,
+        )
+    )
+
+    assert "directory" in text.lower()
+    assert "tag analysis" in text.lower()
