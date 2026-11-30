@@ -1,0 +1,666 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import math
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any, Literal
+
+import httpx
+
+from ...domain.contracts import ModelProfile
+from ...domain.errors import (
+    EmbeddingContextRejectedError,
+    GenerationContextRejectedError,
+    LMStudioAuthenticationError,
+    LMStudioTimeoutError,
+    LMStudioUnavailableError,
+    ModelIncompatibleError,
+    ModelMissingError,
+    StructuredOutputError,
+)
+from .models import LMStudioModel
+from .urls import DEFAULT_LM_STUDIO_BASE_URL, validate_lmstudio_base_url
+
+
+ModelRole = Literal["embedding", "decision", "generation"]
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
+
+
+def _profile_digest(
+    model: LMStudioModel,
+    role: ModelRole,
+    dimensions: int | None,
+) -> str:
+    identity = (
+        model.type,
+        model.key,
+        model.quantization or "",
+        model.size_bytes or 0,
+        model.format or "",
+        model.variant or "",
+        dimensions or 0,
+        role,
+    )
+    canonical = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+class LMStudioGateway:
+    provider = "lmstudio"
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_LM_STUDIO_BASE_URL,
+        api_token: str | None = None,
+        *,
+        client: Any | None = None,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise LMStudioTimeoutError("LM Studio request timeout must be positive.")
+        self.base_url = validate_lmstudio_base_url(base_url)
+        self.timeout_seconds = float(timeout_seconds)
+        self._api_token = (
+            api_token.strip()
+            if isinstance(api_token, str) and api_token.strip()
+            else None
+        )
+        self._client: Any = (
+            client
+            if client is not None
+            else httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+            )
+        )
+
+    @staticmethod
+    def _status_code(exc: BaseException) -> int | None:
+        candidates = [exc]
+        response = getattr(exc, "response", None)
+        if response is not None:
+            candidates.append(response)
+        for candidate in candidates:
+            for attr in ("status_code", "status", "code"):
+                value = getattr(candidate, attr, None)
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, str):
+                    try:
+                        return int(value)
+                    except ValueError:
+                        continue
+        return None
+
+    @classmethod
+    def _translate_transport_error(
+        cls,
+        exc: BaseException,
+        *,
+        embedding_context: bool = False,
+        operation: str = "LM Studio",
+    ) -> LMStudioUnavailableError:
+        if isinstance(
+            exc,
+            (
+                LMStudioUnavailableError,
+                LMStudioTimeoutError,
+                LMStudioAuthenticationError,
+                EmbeddingContextRejectedError,
+            ),
+        ):
+            return exc
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+            return LMStudioTimeoutError(f"{operation} request timed out.")
+
+        status_code = cls._status_code(exc)
+        if status_code in (401, 403):
+            return LMStudioAuthenticationError(
+                f"{operation} authentication failed."
+            )
+        if status_code in (408, 504):
+            return LMStudioTimeoutError(f"{operation} request timed out.")
+        if status_code == 404:
+            return LMStudioUnavailableError(
+                f"{operation} model or endpoint is unavailable."
+            )
+
+        if embedding_context:
+            message = str(exc).casefold()
+            if any(marker in message for marker in (
+                "413",
+                "context",
+                "token",
+                "too long",
+                "payload",
+            )):
+                return EmbeddingContextRejectedError(
+                    "LM Studio rejected the embedding input for context limits."
+                )
+        return LMStudioUnavailableError(
+            f"{operation} is unavailable."
+        )
+
+    def _headers(self) -> dict[str, str] | None:
+        if self._api_token is None:
+            return None
+        return {"Authorization": f"Bearer {self._api_token}"}
+
+    def _url(self, path: str) -> str:
+        return f"{self.base_url}{path}"
+
+    async def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if close is not None:
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+
+    @staticmethod
+    def _validate_model(model: str) -> None:
+        if not isinstance(model, str) or not model.strip():
+            raise ModelMissingError("An LM Studio model key is required.")
+
+    def _catalog_models(self, payload: Any) -> tuple[LMStudioModel, ...]:
+        raw_models: Any
+        if isinstance(payload, list):
+            raw_models = payload
+        elif isinstance(payload, Mapping):
+            raw_models = payload.get("models")
+            if raw_models is None:
+                raw_models = payload.get("data")
+        else:
+            raw_models = None
+        if not isinstance(raw_models, list):
+            raise LMStudioUnavailableError(
+                "LM Studio returned a malformed model catalog."
+            )
+
+        models: list[LMStudioModel] = []
+        for raw in raw_models:
+            if not isinstance(raw, Mapping):
+                continue
+            try:
+                models.append(LMStudioModel.model_validate(raw))
+            except Exception:
+                continue
+        return tuple(models)
+
+    async def list_models(self) -> tuple[LMStudioModel, ...]:
+        try:
+            response = await self._client.get(
+                self._url("/api/v1/models"),
+                headers=self._headers(),
+            )
+        except (
+            ConnectionError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(exc) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio authentication failed."
+            )
+        if status_code == 404:
+            raise LMStudioUnavailableError(
+                "LM Studio model catalog endpoint is unavailable."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                f"LM Studio model catalog request failed with HTTP {status_code}."
+            )
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed JSON."
+            ) from None
+        return self._catalog_models(payload)
+
+    async def model_profile(
+        self,
+        role: ModelRole,
+        model: str,
+    ) -> ModelProfile:
+        self._validate_model(model)
+        if role not in ("embedding", "decision", "generation"):
+            raise ModelIncompatibleError(
+                f"Unsupported LM Studio role: {role}."
+            )
+
+        models = await self.list_models()
+        selected = next(
+            (item for item in models if item.key == model.strip()),
+            None,
+        )
+        if selected is None:
+            raise ModelMissingError(
+                f"LM Studio model is not installed: {model}."
+            )
+        required_type = {
+            "embedding": "embedding",
+            "decision": "decision",
+            "generation": "llm",
+        }[role]
+        if selected.type != required_type:
+            raise ModelIncompatibleError(
+                f"LM Studio model {model} lacks the required {role} capability."
+            )
+
+        context_length = selected.max_context_length
+        if context_length is None or context_length <= 0:
+            raise ModelIncompatibleError(
+                f"LM Studio model {model} reports no usable context length."
+            )
+
+        dimensions = selected.dimensions if role == "embedding" else None
+        return ModelProfile(
+            role=role,
+            model=selected.key,
+            digest=_profile_digest(selected, role, dimensions),
+            context_length=context_length,
+            dimensions=dimensions,
+            capabilities=selected.capabilities,
+        )
+
+    @staticmethod
+    def _normalize_messages(
+        messages: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for message in messages:
+            role = message.get("role")
+            content = message.get("content")
+            if not isinstance(role, str):
+                continue
+            images = message.get("images")
+            mime_type = message.get("image_mime_type")
+            if isinstance(images, (tuple, list)):
+                parts: list[dict[str, Any]] = []
+                if content is not None:
+                    parts.append({"type": "text", "text": str(content)})
+                for image in images:
+                    if isinstance(image, (bytes, bytearray, memoryview)):
+                        encoded = base64.b64encode(bytes(image)).decode("ascii")
+                        mime = (
+                            mime_type
+                            if isinstance(mime_type, str) and mime_type.strip()
+                            else "application/octet-stream"
+                        )
+                        url = f"data:{mime};base64,{encoded}"
+                    elif isinstance(image, str):
+                        url = image
+                    else:
+                        continue
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": url},
+                        }
+                    )
+                normalized.append({"role": role, "content": parts})
+            else:
+                normalized.append({"role": role, "content": content})
+        return normalized
+
+    async def chat(
+        self,
+        model: str,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        schema: Mapping[str, Any] | None = None,
+        keep_alive: float | str | None = None,
+    ) -> str:
+        del keep_alive
+        self._validate_model(model)
+        payload: dict[str, Any] = {
+            "model": model.strip(),
+            "messages": self._normalize_messages(messages),
+            "stream": False,
+        }
+        if schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "file_tagger_schema",
+                    "strict": True,
+                    "schema": dict(schema),
+                },
+            }
+
+        try:
+            response = await self._client.post(
+                self._url("/v1/chat/completions"),
+                json=payload,
+                headers=self._headers(),
+            )
+        except (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(
+                exc,
+                operation="LM Studio chat",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio chat is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio chat authentication failed."
+            )
+        if status_code == 404:
+            raise ModelMissingError(
+                f"LM Studio model is not installed: {model}."
+            )
+        if status_code == 413:
+            raise GenerationContextRejectedError(
+                "LM Studio chat input exceeded the model context."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                "LM Studio chat request failed."
+            )
+
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise StructuredOutputError(
+                "LM Studio returned malformed chat JSON."
+            ) from None
+        choices = payload.get("choices") if isinstance(payload, Mapping) else None
+        if not isinstance(choices, list) or not choices:
+            raise StructuredOutputError(
+                "LM Studio returned an empty chat response."
+            )
+        message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str) or not content.strip():
+            raise StructuredOutputError(
+                "LM Studio returned an empty chat response."
+            )
+        return content
+
+    async def chat_stream(
+        self,
+        model: str,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        schema: Mapping[str, Any] | None = None,
+        keep_alive: float | str | None = None,
+    ) -> AsyncIterator[str]:
+        del keep_alive
+        self._validate_model(model)
+        payload: dict[str, Any] = {
+            "model": model.strip(),
+            "messages": self._normalize_messages(messages),
+            "stream": True,
+        }
+        if schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "file_tagger_schema",
+                    "strict": True,
+                    "schema": dict(schema),
+                },
+            }
+
+        stream = getattr(self._client, "stream", None)
+        if callable(stream):
+            try:
+                async with stream(
+                    "POST",
+                    self._url("/v1/chat/completions"),
+                    json=payload,
+                    headers=self._headers(),
+                ) as response:
+                    status_code = getattr(response, "status_code", 200)
+                    if status_code in (401, 403):
+                        raise LMStudioAuthenticationError(
+                            "LM Studio chat authentication failed."
+                        )
+                    if status_code == 404:
+                        raise ModelMissingError(
+                            f"LM Studio model is not installed: {model}."
+                        )
+                    if status_code is not None and not 200 <= status_code < 300:
+                        raise LMStudioUnavailableError(
+                            "LM Studio streaming chat request failed."
+                        )
+                    async for line in response.aiter_lines():
+                        if not isinstance(line, str):
+                            continue
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data)
+                        except json.JSONDecodeError:
+                            raise StructuredOutputError(
+                                "LM Studio returned malformed streaming chat JSON."
+                            ) from None
+                        choices = event.get("choices") if isinstance(event, Mapping) else None
+                        if not isinstance(choices, list):
+                            continue
+                        for choice in choices:
+                            if not isinstance(choice, Mapping):
+                                continue
+                            delta = choice.get("delta")
+                            content = (
+                                delta.get("content")
+                                if isinstance(delta, Mapping)
+                                else None
+                            )
+                            if isinstance(content, str) and content:
+                                yield content
+            except (
+                LMStudioUnavailableError,
+                LMStudioTimeoutError,
+                LMStudioAuthenticationError,
+                ModelMissingError,
+                StructuredOutputError,
+            ):
+                raise
+            except (
+                TimeoutError,
+                asyncio.TimeoutError,
+                httpx.TimeoutException,
+            ) as exc:
+                raise LMStudioTimeoutError(
+                    "LM Studio streaming chat request timed out."
+                ) from exc
+            return
+
+        try:
+            response = await self._client.post(
+                self._url("/v1/chat/completions"),
+                json=payload,
+                headers=self._headers(),
+            )
+        except (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+        ) as exc:
+            raise LMStudioTimeoutError(
+                "LM Studio streaming chat request timed out."
+            ) from exc
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio chat authentication failed."
+            )
+        if status_code == 404:
+            raise ModelMissingError(
+                f"LM Studio model is not installed: {model}."
+            )
+        text = getattr(response, "text", "")
+        for line in str(text).splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                raise StructuredOutputError(
+                    "LM Studio returned malformed streaming chat JSON."
+                ) from None
+            choices = event.get("choices") if isinstance(event, Mapping) else None
+            if not isinstance(choices, list):
+                continue
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    continue
+                delta = choice.get("delta")
+                content = (
+                    delta.get("content")
+                    if isinstance(delta, Mapping)
+                    else None
+                )
+                if isinstance(content, str) and content:
+                    yield content
+
+    async def embed(
+        self,
+        model: str,
+        text: str | Sequence[str],
+        *,
+        dimensions: int | None = None,
+        truncate: Literal[False] = False,
+    ) -> tuple[tuple[float, ...], ...]:
+        if truncate is not False:
+            raise EmbeddingContextRejectedError(
+                "LM Studio embeddings must never request input truncation."
+            )
+        self._validate_model(model)
+        if dimensions is not None and (
+            not isinstance(dimensions, int) or dimensions <= 0
+        ):
+            raise EmbeddingContextRejectedError(
+                "LM Studio embedding dimensions must be positive."
+            )
+
+        input_value: str | list[str] = (
+            text
+            if isinstance(text, str)
+            else [str(item) for item in text]
+        )
+        payload: dict[str, Any] = {
+            "model": model.strip(),
+            "input": input_value,
+        }
+        if dimensions is not None:
+            payload["dimensions"] = dimensions
+
+        try:
+            response = await self._client.post(
+                self._url("/v1/embeddings"),
+                json=payload,
+                headers=self._headers(),
+            )
+        except (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(
+                exc,
+                embedding_context=True,
+                operation="LM Studio embedding",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio embedding is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio embedding authentication failed."
+            )
+        if status_code == 404:
+            raise ModelMissingError(
+                f"LM Studio embedding model is not installed: {model}."
+            )
+        if status_code == 413:
+            raise EmbeddingContextRejectedError(
+                "LM Studio embedding input exceeded the model context."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                "LM Studio embedding request failed."
+            )
+
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed embedding JSON."
+            ) from None
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if not isinstance(data, list) or not data:
+            raise LMStudioUnavailableError(
+                "LM Studio returned a malformed embedding response."
+            )
+
+        vectors: list[tuple[float, ...]] = []
+        for item in data:
+            if not isinstance(item, Mapping):
+                raise LMStudioUnavailableError(
+                    "LM Studio returned a malformed embedding response."
+                )
+            vector = item.get("embedding")
+            if not isinstance(vector, list):
+                raise LMStudioUnavailableError(
+                    "LM Studio returned a malformed embedding response."
+                )
+            values: list[float] = []
+            for value in vector:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise StructuredOutputError(
+                        "LM Studio returned a non-numeric embedding vector."
+                    )
+                numeric = float(value)
+                if not math.isfinite(numeric):
+                    raise StructuredOutputError(
+                        "LM Studio returned a non-finite embedding vector."
+                    )
+                values.append(numeric)
+            if dimensions is not None and len(values) != dimensions:
+                raise LMStudioUnavailableError(
+                    "LM Studio embedding dimensions do not match the requested profile."
+                )
+            vectors.append(tuple(values))
+
+        expected_count = 1 if isinstance(text, str) else len(text)
+        if len(vectors) != expected_count:
+            raise LMStudioUnavailableError(
+                "LM Studio returned one malformed embedding batch."
+            )
+        return tuple(vectors)
