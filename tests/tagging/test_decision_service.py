@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from file_tagger.adapters.ollama.gateway import OllamaGateway
+from file_tagger.adapters.lmstudio.gateway import LMStudioGateway
 from file_tagger.domain.contracts import TagDecision
 from file_tagger.domain.errors import GeminiUnavailableError, ModelIncompatibleError
 from file_tagger.tagging.cache import CachedTagRecommendations
@@ -73,6 +73,43 @@ def test_tag_decision_uses_one_installed_model_request() -> None:
     assert len(gateway.calls[0]["questions"]) == 3
 
 
+def test_decision_gateway_never_falls_back_to_inference_chat() -> None:
+    class LMStudioShapedGateway:
+        def __init__(self) -> None:
+            self.system_one_calls = 0
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            del state
+            self.system_one_calls += 1
+            return {
+                "answers": {
+                    name: choice("accept", 0.9)
+                    for name in questions
+                }
+            }
+
+        async def chat(self, *args: Any, **kwargs: Any) -> str:
+            del args, kwargs
+            raise AssertionError("Decision requests must not use chat.")
+
+    gateway = LMStudioShapedGateway()
+    result = decide_tags(
+        "encounter table",
+        ["dungeon", "rpg", "invoice"],
+        model="decision-key",
+        gateway=gateway,
+    )
+
+    assert gateway.system_one_calls == 1
+    assert [item.tag for item in result.accepted] == ["dungeon", "rpg", "invoice"]
+
+
 def test_gemini_decision_model_uses_injected_gateway() -> None:
     gateway = FakeGateway([choice("accept", 0.93)])
 
@@ -92,13 +129,13 @@ def test_exact_gemini_decision_model_without_gateway_raises_unavailable(
 ) -> None:
     import file_tagger.tagging.decision_service as decision_service
 
-    def unexpected_ollama_gateway() -> None:
-        raise AssertionError("OllamaGateway must not be constructed")
+    def unexpected_lmstudio_gateway() -> None:
+        raise AssertionError("LMStudioGateway must not be constructed")
 
     monkeypatch.setattr(
         decision_service,
-        "OllamaGateway",
-        unexpected_ollama_gateway,
+        "LMStudioGateway",
+        unexpected_lmstudio_gateway,
     )
 
     with pytest.raises(GeminiUnavailableError):
@@ -407,7 +444,7 @@ def test_more_than_supported_question_count_is_rejected() -> None:
 
 
 def test_cloud_model_tags_are_rejected_by_gateway() -> None:
-    gateway = OllamaGateway(client=object())
+    gateway = LMStudioGateway(client=object())
 
     with pytest.raises(ModelIncompatibleError, match="Cloud"):
         decide_tags(

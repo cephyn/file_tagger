@@ -160,10 +160,83 @@ class LMStudioGateway:
             if hasattr(result, "__await__"):
                 await result
 
+    async def system_one(
+        self,
+        model: str,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        keep_alive: float | str | None = None,
+    ) -> Mapping[str, Any]:
+        del keep_alive
+        self._validate_model(model)
+        payload = {
+            "model": model.strip(),
+            "state": state,
+            "questions": dict(questions),
+        }
+        try:
+            response = await self._client.post(
+                self._url("/v1/systemone"),
+                json=payload,
+                headers=self._headers(),
+            )
+        except (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(
+                exc,
+                operation="LM Studio decision",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio decision is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio decision authentication failed."
+            )
+        if status_code == 404:
+            raise ModelMissingError(
+                f"LM Studio decision model is not installed: {model}."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                "LM Studio decision request failed."
+            )
+
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise StructuredOutputError(
+                "LM Studio returned malformed System One JSON."
+            ) from None
+        answers = payload.get("answers") if isinstance(payload, Mapping) else None
+        if not isinstance(answers, Mapping):
+            raise StructuredOutputError(
+                "LM Studio System One response is missing an answers mapping."
+            )
+        return answers
+
     @staticmethod
     def _validate_model(model: str) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ModelMissingError("An LM Studio model key is required.")
+        normalized = model.strip().lower()
+        if any(marker in normalized for marker in (
+            ":cloud",
+            "-cloud",
+            "cloud:",
+            ".cloud",
+        )):
+            raise ModelIncompatibleError(
+                "Cloud-hosted model variants are not supported in LM Studio."
+            )
 
     def _catalog_models(self, payload: Any) -> tuple[LMStudioModel, ...]:
         raw_models: Any

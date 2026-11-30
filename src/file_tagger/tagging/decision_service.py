@@ -6,12 +6,12 @@ import math
 from typing import Any, Literal, Protocol, TypeVar
 
 from ..adapters.gemini.gateway import GEMINI_DECISION_MODEL
-from ..adapters.ollama.gateway import OllamaGateway
+from ..adapters.lmstudio.gateway import LMStudioGateway
 from ..domain.contracts import DomainRecord, TagDecision
 from ..domain.errors import GeminiUnavailableError
 
 
-DEFAULT_DECISION_MODEL = "nimble:9b"
+DEFAULT_DECISION_MODEL = "decision-key"
 MAX_SYSTEM_ONE_QUESTIONS = 64
 MAX_SYSTEM_ONE_TEXT_AND_SCHEMA_BYTES = 64 * 1024
 # System One probability values are tolerated to six decimal places for rounding.
@@ -87,13 +87,13 @@ async def decide_tags_async(
 
     if (
         model.strip() == GEMINI_DECISION_MODEL
-        and (gateway is None or isinstance(gateway, OllamaGateway))
+        and gateway is None
     ):
         raise GeminiUnavailableError(
             "The Gemini decision gateway is unavailable."
         )
     owns_gateway = gateway is None
-    selected_gateway: DecisionGateway = gateway or OllamaGateway()
+    selected_gateway: DecisionGateway = gateway or LMStudioGateway()
     try:
         response = await selected_gateway.system_one(
             model.strip(),
