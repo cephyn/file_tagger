@@ -28,6 +28,7 @@ from ..domain.errors import (
     GenerationContextRejectedError,
     GeminiUnavailableError,
     ModelIncompatibleError,
+    OllamaUnavailableError,
     StructuredOutputError,
     UncitedAnswerError,
 )
@@ -796,12 +797,15 @@ async def execute_search_plan_async(
     )
     embeddings: tuple[tuple[float, ...], ...] | None = None
     if selected_profile is not None:
-        embeddings = await _embed_queries(
-            embedding_gateway,
-            selected_profile,
-            queries,
-            cancellation_check=cancellation_check,
-        )
+        try:
+            embeddings = await _embed_queries(
+                embedding_gateway,
+                selected_profile,
+                queries,
+                cancellation_check=cancellation_check,
+            )
+        except (GeminiUnavailableError, OllamaUnavailableError):
+            embeddings = None
 
     candidates: list[SearchResult] = []
     for index, query in enumerate(queries):

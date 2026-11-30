@@ -5,7 +5,6 @@ from pydantic import Field, model_validator
 
 from ..cost_estimator import (
     CloudCostEstimate,
-    DirectoryGeminiBatchEstimate,
     compute_directory_batch_source_digest,
 )
 from ..domain.contracts import DomainRecord, TagDecision
@@ -52,20 +51,6 @@ class DirectoryScanPreflight(DomainRecord):
             file_hashes=tuple(scan_file.file_hash for scan_file in ordered_files),
             index_identity="directory-index-v1",
         )
-        approved_source_digest = getattr(
-            self.estimate,
-            "approved_source_digest",
-            "",
-        )
-        if (
-            isinstance(self.estimate, DirectoryGeminiBatchEstimate)
-            and approved_source_digest
-            and approved_source_digest != digest
-        ):
-            raise ValueError(
-                "Directory scan batch estimate was approved for stale or "
-                "different source data."
-            )
         object.__setattr__(self, "batch_source_digest", digest)
         return self
 

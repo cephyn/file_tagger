@@ -250,6 +250,19 @@ def test_docling_adapter_extracts_modern_text(
     assert "# Local text" in content
 
 
+def test_real_plain_text_file_extracts_content(tmp_path: Path) -> None:
+    source = tmp_path / "weird_adv_seeds.txt"
+    source.write_text(
+        "A weathered traveler asks for a torch.",
+        encoding="utf-8",
+    )
+
+    extracted = extract_document(source)
+
+    assert extracted.status != "failed"
+    assert "weathered traveler" in extracted.full_markdown
+
+
 def test_real_pdf_fixture_extracts_text() -> None:
     source = Path(__file__).resolve().parents[1] / "fixtures" / "library" / "encounters.pdf"
 

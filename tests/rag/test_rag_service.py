@@ -1896,6 +1896,49 @@ def test_search_plan_subqueries_are_merged_and_diversified() -> None:
     assert len({result.chunk_id for result in evidence}) == len(evidence)
 
 
+def test_search_plan_falls_back_to_lexical_search_when_embedding_is_unavailable() -> None:
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="gemini-embedding-digest",
+        context_length=32_768,
+        dimensions=3,
+        capabilities=("embedding",),
+    )
+    lexical = _result("lexical", r"C:\campaign\temple.md", 1, 0.9)
+    search = HybridRecordingSearch(
+        {"flooded temple": (lexical,)},
+        profile,
+    )
+
+    class UnavailableEmbeddingGateway:
+        def embed(self, *args, **kwargs):
+            del args, kwargs
+            raise GeminiUnavailableError("Gemini is unavailable.")
+
+    plan = SearchPlan(
+        question="Find the flooded temple",
+        intent_names=("encounters",),
+        exact_terms=("flooded temple",),
+        paraphrase_queries=("temple guardians",),
+        evidence_categories=("encounters",),
+    )
+
+    evidence = execute_search_plan(
+        plan,
+        search,
+        embedding_gateway=UnavailableEmbeddingGateway(),
+        embedding_profile=profile,
+        model_digest=profile.digest,
+        index_version=profile.default_index_version,
+        per_query_limit=4,
+        limit=3,
+    )
+
+    assert [result.chunk_id for result in evidence] == ["lexical"]
+    assert [call["embedding"] for call in search.calls] == [(), ()]
+
+
 def test_search_plan_executes_exact_terms_and_paraphrases_as_hybrid() -> None:
     profile = ModelProfile(
         role="embedding",

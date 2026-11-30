@@ -1,3 +1,4 @@
+from dataclasses import fields as dataclass_fields, replace
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ from file_tagger.tagging.directory_scan import (
     partition_directory_decisions,
 )
 from file_tagger.indexing.chunker import DocumentChunk
+from file_tagger.indexing.service import GeminiDirectoryBatchEstimate
 
 
 def make_scan_result(
@@ -185,6 +187,57 @@ def test_directory_preflight_recomputes_caller_supplied_stale_batch_digest() -> 
 
     assert preflight.batch_source_digest != "caller-supplied-stale-digest"
     assert len(preflight.batch_source_digest) == 64
+
+
+def test_directory_preflight_does_not_compare_indexing_and_preflight_digest_representations(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    chunk = DocumentChunk(
+        stable_id="chunk-0",
+        ordinal=0,
+        page_number=1,
+        text="source document",
+        source_span=(0, 15),
+        content_hash="chunk-hash",
+    )
+    scan_file = DirectoryScanFile(
+        path=str(source.resolve()),
+        document_state="source document",
+        file_hash="file-hash",
+        size=source.stat().st_size,
+        modified_ns=source.stat().st_mtime_ns,
+    )
+    base_estimate = estimate_directory_gemini_batch_cost(
+        ("source document",),
+        ((chunk,),),
+        provider="gemini",
+        file_paths=(str(source.resolve()),),
+        file_hashes=("file-hash",),
+        index_identity="gemini-index-v1",
+    )
+    estimate_values = {
+        field.name: getattr(base_estimate, field.name)
+        for field in dataclass_fields(base_estimate)
+    }
+    estimate = GeminiDirectoryBatchEstimate(
+        batch_id="batch-modern-index",
+        **estimate_values,
+    )
+    estimate = replace(
+        estimate,
+        approved_source_digest="indexing-route-digest",
+    )
+
+    preflight = DirectoryScanPreflight(
+        files=(scan_file,),
+        provider="gemini",
+        estimate=estimate,
+        chunks_by_file={str(source.resolve()): (chunk,)},
+    )
+
+    assert preflight.batch_source_digest != estimate.approved_source_digest
 
 
 class FakeCandidateService:

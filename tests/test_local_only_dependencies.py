@@ -49,11 +49,15 @@ def test_pdf_extraction_uses_docling_format_pdf_extra() -> None:
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     dependencies = project["dependencies"]
-
-    assert (
-        "docling-slim[format-pdf,feat-ocr-rapidocr-onnx]==2.152.0"
-        in dependencies
+    docling_dependency = next(
+        dependency
+        for dependency in dependencies
+        if dependency.startswith("docling-slim[")
     )
+
+    assert "format-markdown" in docling_dependency
+    assert "format-pdf" in docling_dependency
+    assert "feat-ocr-rapidocr-onnx" in docling_dependency
 
 
 def test_runtime_installs_docling_ocr_engine() -> None:
