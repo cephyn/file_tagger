@@ -23,11 +23,11 @@ SUPPORTED_EMBEDDING_DIMENSIONS = frozenset({256, 512, 768})
 class RequiredModels(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    embedding: str = Field(min_length=1)
-    decision: str = Field(min_length=1)
-    generation: str = Field(min_length=1)
+    embedding: str | None = Field(default=None, min_length=1)
+    decision: str | None = Field(default=None, min_length=1)
+    generation: str | None = Field(default=None, min_length=1)
 
-    def as_mapping(self) -> dict[str, str]:
+    def as_mapping(self) -> dict[str, str | None]:
         return {
             "embedding": self.embedding,
             "decision": self.decision,

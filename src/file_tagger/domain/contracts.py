@@ -42,6 +42,7 @@ class LMStudioReadiness(DomainRecord):
     available: bool
     base_url: str
     missing_roles: tuple[str, ...] = ()
+    missing_models: tuple[str, ...] = ()
     incompatible_models: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
 
