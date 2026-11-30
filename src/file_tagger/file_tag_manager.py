@@ -57,6 +57,7 @@ from .ui.cost_confirmation import CloudCostConfirmationDialog
 from .ui.directory_scan import DirectoryScanOptionsDialog, DirectoryScanWorker
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
+from .ui.ai_provider_settings import AIProviderSettingsDialog
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
 from .utils import is_dark_color, get_score_color, open_file, open_containing_folder
 from .infrastructure.app_paths import AppPaths
@@ -751,7 +752,9 @@ class FileTagManager(QMainWindow):
         ai_provider_settings_action = settings_menu.addAction(
             "AI Provider & Readiness"
         )
-        ai_provider_settings_action.triggered.connect(self.show_ollama_settings)
+        ai_provider_settings_action.triggered.connect(
+            self.show_ai_provider_settings
+        )
 
         home_dir_action = settings_menu.addAction("Set Home Directory")
         home_dir_action.triggered.connect(self.set_home_directory)
@@ -2087,7 +2090,7 @@ class FileTagManager(QMainWindow):
         )
         return removed
 
-    def show_ollama_settings(self) -> None:
+    def show_ai_provider_settings(self) -> None:
         """Show the provider-aware AI readiness and settings dialog."""
         runtime = getattr(self, "modern_runtime", None)
         report = getattr(runtime, "readiness", None)
@@ -2095,15 +2098,15 @@ class FileTagManager(QMainWindow):
             reason = (
                 runtime.unavailable_reason
                 if runtime is not None
-                else "the modern Ollama runtime is not initialized."
+                else "the modern LM Studio runtime is not initialized."
             )
             report = ReadinessReport(
                 ready=False,
                 blocked_roles=("indexing", "search", "tagging"),
-                instructions=(f"Ollama readiness unavailable: {reason}",),
+                instructions=(f"LM Studio readiness unavailable: {reason}",),
                 errors=(str(reason),),
             )
-        dialog = OllamaSettingsDialog(
+        dialog = AIProviderSettingsDialog(
             report,
             runtime_refresh_provider=runtime,
             parent=self,
@@ -2122,6 +2125,10 @@ class FileTagManager(QMainWindow):
             ),
         )
         dialog.exec()
+
+    def show_ollama_settings(self) -> None:
+        """Backward-compatible alias for the provider settings dialog."""
+        self.show_ai_provider_settings()
 
     def show_password_management(self):
         """Show the password management dialog."""
