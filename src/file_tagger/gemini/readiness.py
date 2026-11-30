@@ -18,7 +18,7 @@ from ..domain.errors import (
     GeminiUnavailableError,
     ModelIncompatibleError,
 )
-from ..ollama.readiness import ReadinessReport, RequiredModels
+from ..domain.readiness import ReadinessReport, RequiredModels
 from ..persistence.models import ModelProfileRecord
 
 

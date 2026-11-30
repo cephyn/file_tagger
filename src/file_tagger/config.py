@@ -1,5 +1,6 @@
 import os
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
@@ -15,6 +16,10 @@ from .domain.errors import (
 )
 from .infrastructure.app_paths import AppPaths
 from .security.password_vault import CredentialStatus, PasswordVault
+from .adapters.lmstudio.urls import (
+    DEFAULT_LM_STUDIO_BASE_URL,
+    validate_lmstudio_base_url,
+)
 
 
 def _get_app_paths() -> AppPaths:
@@ -173,8 +178,15 @@ class Config:
             raise PasswordEncryptionError("Encrypted configuration is invalid.")
         config.setdefault("home_directory", str(Path.home()))
         config.setdefault("system_message", DEFAULT_SYSTEM_MESSAGE)
-        config.setdefault("ai_provider", "ollama")
+        provider = config.setdefault("ai_provider", "lmstudio")
+        if provider == "ollama":
+            config["ai_provider"] = "lmstudio"
+        elif provider not in ("lmstudio", "gemini"):
+            config["ai_provider"] = "lmstudio"
         config.setdefault("gemini_api_key", None)
+        config.setdefault("lmstudio_base_url", DEFAULT_LM_STUDIO_BASE_URL)
+        config.setdefault("lmstudio_api_token", None)
+        config.setdefault("lmstudio_models", {})
         return config
 
     @staticmethod
@@ -182,8 +194,11 @@ class Config:
         return {
             "home_directory": str(Path.home()),
             "system_message": DEFAULT_SYSTEM_MESSAGE,
-            "ai_provider": "ollama",
+            "ai_provider": "lmstudio",
             "gemini_api_key": None,
+            "lmstudio_base_url": DEFAULT_LM_STUDIO_BASE_URL,
+            "lmstudio_api_token": None,
+            "lmstudio_models": {},
         }
 
     def save(self) -> None:
@@ -269,15 +284,18 @@ class Config:
         self.save()
 
     def set_ai_provider(self, provider: str) -> bool:
-        if provider not in ("ollama", "gemini"):
+        if provider not in ("lmstudio", "gemini"):
             return False
         self.config_data["ai_provider"] = provider
         self.save()
         return True
 
     def get_ai_provider(self) -> str:
-        provider = self.config_data.get("ai_provider", "ollama")
-        return provider if provider in ("ollama", "gemini") else "ollama"
+        provider = self.config_data.get("ai_provider", "lmstudio")
+        if provider == "ollama":
+            self.config_data["ai_provider"] = "lmstudio"
+            return "lmstudio"
+        return provider if provider in ("lmstudio", "gemini") else "lmstudio"
 
     def set_gemini_api_key(self, api_key: str) -> None:
         trimmed = api_key.strip()
@@ -295,4 +313,84 @@ class Config:
 
     def clear_gemini_api_key(self) -> None:
         self.config_data["gemini_api_key"] = None
+        self.save()
+
+    def get_lmstudio_base_url(self) -> str:
+        base_url = self.config_data.get(
+            "lmstudio_base_url",
+            DEFAULT_LM_STUDIO_BASE_URL,
+        )
+        if not isinstance(base_url, str):
+            return DEFAULT_LM_STUDIO_BASE_URL
+        try:
+            return validate_lmstudio_base_url(base_url)
+        except ValueError:
+            return DEFAULT_LM_STUDIO_BASE_URL
+
+    def set_lmstudio_base_url(self, base_url: str) -> None:
+        validated = validate_lmstudio_base_url(base_url)
+        self.config_data["lmstudio_base_url"] = validated
+        self.save()
+
+    def get_lmstudio_api_token(self) -> str | None:
+        api_token = self.config_data.get("lmstudio_api_token")
+        if not isinstance(api_token, str):
+            return None
+        trimmed = api_token.strip()
+        return trimmed or None
+
+    def set_lmstudio_api_token(self, api_token: str | None) -> None:
+        if api_token is None:
+            self.config_data["lmstudio_api_token"] = None
+        else:
+            trimmed = api_token.strip()
+            self.config_data["lmstudio_api_token"] = trimmed or None
+        self.save()
+
+    def clear_lmstudio_api_token(self) -> None:
+        self.set_lmstudio_api_token(None)
+
+    def get_lmstudio_models(self) -> dict[str, str | None]:
+        stored = self.config_data.get("lmstudio_models")
+        if not isinstance(stored, dict):
+            stored = {}
+        result: dict[str, str | None] = {
+            "embedding": None,
+            "decision": None,
+            "generation": None,
+        }
+        for internal_role, persisted_key in (
+            ("embedding", "embedding"),
+            ("decision", "decision"),
+            ("generation", "inference"),
+        ):
+            value = stored.get(persisted_key)
+            if isinstance(value, str) and value.strip():
+                result[internal_role] = value.strip()
+        return result
+
+    def set_lmstudio_models(
+        self,
+        models: Mapping[str, str | None],
+    ) -> None:
+        allowed_roles = {"embedding", "decision", "generation", "inference"}
+        unknown_roles = set(models).difference(allowed_roles)
+        if unknown_roles:
+            raise ValueError(
+                "Unsupported LM Studio role: "
+                + ", ".join(sorted(unknown_roles))
+            )
+
+        stored = self.config_data.get("lmstudio_models")
+        if not isinstance(stored, dict):
+            stored = {}
+        persisted = dict(stored)
+        for role, model in models.items():
+            persisted_key = "inference" if role in ("generation", "inference") else role
+            persisted[persisted_key] = (
+                model.strip()
+                if isinstance(model, str) and model.strip()
+                else None
+            )
+        self.config_data["lmstudio_models"] = persisted
         self.save()

@@ -17,6 +17,18 @@ class OllamaTimeoutError(OllamaUnavailableError):
     """Raised when a local Ollama operation exceeds its timeout."""
 
 
+class LMStudioUnavailableError(FileTaggerError):
+    """Raised when LM Studio is unavailable."""
+
+
+class LMStudioTimeoutError(LMStudioUnavailableError):
+    """Raised when an LM Studio operation exceeds its timeout."""
+
+
+class LMStudioAuthenticationError(FileTaggerError):
+    """Raised when LM Studio authentication fails."""
+
+
 class RemoteOllamaHostError(FileTaggerError):
     """Raised when Ollama is configured with a non-loopback origin."""
 

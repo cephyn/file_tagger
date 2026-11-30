@@ -1,6 +1,8 @@
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic import model_validator
 
 
 class DomainRecord(BaseModel):
@@ -34,6 +36,73 @@ class OllamaReadiness(DomainRecord):
             and not self.incompatible_models
             and not self.errors
         )
+
+
+class LMStudioReadiness(DomainRecord):
+    available: bool
+    base_url: str
+    missing_roles: tuple[str, ...] = ()
+    incompatible_models: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.available
+            and not self.missing_roles
+            and not self.incompatible_models
+            and not self.errors
+        )
+
+    @model_validator(mode="after")
+    def sanitize_errors(self) -> "LMStudioReadiness":
+        sanitized: list[str] = []
+        for error in self.errors:
+            lowered = error.lower()
+            if any(marker in lowered for marker in (
+                "token",
+                "authorization",
+                "bearer",
+                "api_key",
+                "api key",
+            )) or "lm-studio-test-token" in lowered:
+                item = "LM Studio authentication failed."
+            else:
+                item = re.sub(
+                    r"https?://[^/\s]+@[^\s]+",
+                    "http://loopback",
+                    error,
+                )
+                item = re.sub(
+                    r"Bearer\s+\S+",
+                    "Bearer [redacted]",
+                    item,
+                    flags=re.I,
+                ).strip()
+            if item:
+                sanitized.append(item)
+        object.__setattr__(self, "errors", tuple(dict.fromkeys(sanitized)))
+        return self
+
+
+class LocalModelSelections(DomainRecord):
+    embedding: str | None = None
+    decision: str | None = None
+    generation: str | None = None
+
+    def as_mapping(self) -> dict[str, str | None]:
+        return {
+            "embedding": self.embedding,
+            "decision": self.decision,
+            "generation": self.generation,
+        }
+
+
+class LocalModelChoice(DomainRecord):
+    role: Literal["embedding", "decision", "generation"]
+    model: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+    loaded: bool = False
 
 
 class GeminiReadiness(DomainRecord):

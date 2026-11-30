@@ -1,16 +1,19 @@
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .benchmarks import BenchmarkResult, run_model_benchmark
 from ..domain.contracts import (
-    GeminiReadiness,
-    HardwareReport,
     ModelProfile,
     OllamaReadiness,
+)
+from ..domain.readiness import (
+    ReadinessReport,
+    RequiredModels,
+    ROLE_FEATURES,
+    SUPPORTED_EMBEDDING_DIMENSIONS,
 )
 from ..domain.errors import (
     ModelIncompatibleError,
@@ -18,73 +21,6 @@ from ..domain.errors import (
     OllamaUnavailableError,
 )
 from ..persistence.models import ModelProfileRecord
-from .model_recommender import ModelRecommendation
-
-
-ROLE_FEATURES = {
-    "embedding": ("indexing", "search"),
-    "decision": ("tagging",),
-    "generation": ("rag", "search"),
-}
-SUPPORTED_EMBEDDING_DIMENSIONS = frozenset({256, 512, 768})
-
-
-class RequiredModels(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    embedding: str = Field(min_length=1)
-    decision: str = Field(min_length=1)
-    generation: str = Field(min_length=1)
-
-    def as_mapping(self) -> dict[str, str]:
-        return {
-            "embedding": self.embedding,
-            "decision": self.decision,
-            "generation": self.generation,
-        }
-
-
-class ReadinessReport(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    ready: bool
-    provider: Literal["ollama", "gemini"] = "ollama"
-    blocked_roles: tuple[str, ...] = ()
-    blocked_model_roles: tuple[str, ...] = ()
-    instructions: tuple[str, ...] = ()
-    warnings: tuple[str, ...] = ()
-    errors: tuple[str, ...] = ()
-    profiles: tuple[ModelProfile, ...] = ()
-    benchmarks: tuple[BenchmarkResult, ...] = ()
-    ollama: OllamaReadiness | None = None
-    gemini: GeminiReadiness | None = None
-    hardware: HardwareReport | None = None
-    recommendation: ModelRecommendation | None = None
-    selected_models: RequiredModels | None = None
-
-    def selected_profile(self, role: str) -> ModelProfile | None:
-        if self.selected_models is None:
-            return None
-        if role in self.blocked_model_roles:
-            return None
-        selected_model = self.selected_models.as_mapping().get(role)
-        if selected_model is None:
-            return None
-        selected = next(
-            (
-                profile
-                for profile in self.profiles
-                if profile.role == role and profile.model == selected_model
-            ),
-            None,
-        )
-        if (
-            role == "embedding"
-            and selected is not None
-            and selected.dimensions not in SUPPORTED_EMBEDDING_DIMENSIONS
-        ):
-            return None
-        return selected
 
 
 def _cloud_model(model: str) -> bool:

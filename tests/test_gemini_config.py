@@ -1,17 +1,100 @@
 import pytest
 
 from file_tagger.config import Config
+from file_tagger.adapters.lmstudio.urls import validate_lmstudio_base_url
 
 
-def test_gemini_config_defaults_to_ollama_without_a_key(
+def test_config_defaults_to_lmstudio_provider(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "default"))
 
     config = Config("test-password")
 
-    assert config.get_ai_provider() == "ollama"
+    assert config.get_ai_provider() == "lmstudio"
     assert config.get_gemini_api_key() is None
+
+
+def test_config_normalizes_legacy_ollama_provider(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "legacy"))
+
+    config = Config("test-password")
+    config.config_data["ai_provider"] = "ollama"
+    config.save()
+
+    reloaded = Config("test-password")
+
+    assert reloaded.get_ai_provider() == "lmstudio"
+
+
+def test_lmstudio_settings_round_trip_only_through_encrypted_config(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "lmstudio"))
+
+    config = Config("test-password")
+    config.set_lmstudio_base_url("http://127.0.0.1:1234")
+    config.set_lmstudio_api_token("lm-studio-test-token")
+    config.set_lmstudio_models(
+        {
+            "generation": "llm-key",
+            "decision": "decision-key",
+            "embedding": "embedding-key",
+        }
+    )
+
+    reloaded = Config("test-password")
+    encrypted = config.paths.config_file.read_bytes()
+
+    assert reloaded.get_lmstudio_base_url() == "http://127.0.0.1:1234"
+    assert reloaded.get_lmstudio_api_token() == "lm-studio-test-token"
+    assert reloaded.get_lmstudio_models() == {
+        "generation": "llm-key",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+    assert b"lm-studio-test-token" not in encrypted
+    assert b"llm-key" not in encrypted
+    assert reloaded.config_data["lmstudio_models"]["inference"] == "llm-key"
+    assert "generation" not in reloaded.config_data["lmstudio_models"]
+
+
+def test_lmstudio_model_selections_validate_three_known_roles(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "roles"))
+    config = Config("test-password")
+
+    config.set_lmstudio_models(
+        {
+            "generation": "llm-key",
+            "decision": "decision-key",
+            "embedding": "embedding-key",
+        }
+    )
+
+    assert config.get_lmstudio_models()["generation"] == "llm-key"
+    with pytest.raises(ValueError, match="Unsupported LM Studio role"):
+        config.set_lmstudio_models({"tool": "tool-key"})
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://127.0.0.1:1234",
+        "http://example.com:1234",
+        "http://127.0.0.1:1234/v1",
+        "http://127.0.0.1:1234?mode=test",
+        "http://user:pass@127.0.0.1:1234",
+        "http://127.0.0.1",
+        "http://127.0.0.1:70000",
+    ],
+)
+def test_invalid_lmstudio_base_url_is_rejected(base_url: str) -> None:
+    with pytest.raises(ValueError, match="LM Studio base URL"):
+        validate_lmstudio_base_url(base_url)
 
 
 def test_gemini_key_round_trips_in_encrypted_config(
@@ -37,7 +120,7 @@ def test_gemini_provider_and_api_key_validation(tmp_path, monkeypatch) -> None:
     config = Config("test-password")
 
     assert config.set_ai_provider("openai") is False
-    assert config.get_ai_provider() == "ollama"
+    assert config.get_ai_provider() == "lmstudio"
     assert config.set_ai_provider("gemini") is True
     assert config.get_ai_provider() == "gemini"
 

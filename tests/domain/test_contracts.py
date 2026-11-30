@@ -28,6 +28,45 @@ from file_tagger.domain.errors import (
     OllamaUnavailableError,
     PasswordEncryptionError,
 )
+from file_tagger.domain.readiness import (
+    LMStudioReadiness,
+    LocalModelChoice,
+    RequiredModels,
+    ReadinessReport,
+)
+
+
+def test_lmstudio_readiness_tracks_available_catalog() -> None:
+    choice = LocalModelChoice(
+        role="generation",
+        model="llm-key",
+        display_name="Test LLM",
+        loaded=True,
+    )
+    lmstudio = LMStudioReadiness(
+        available=True,
+        base_url="http://127.0.0.1:1234",
+        missing_roles=("decision",),
+        incompatible_models=("bad-decision",),
+        errors=("lm-studio-test-token",),
+    )
+    report = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        lm_studio=lmstudio,
+        available_models=(choice,),
+        selected_models=RequiredModels(
+            embedding="embedding-key",
+            decision="decision-key",
+            generation="llm-key",
+        ),
+    )
+
+    assert report.provider == "lmstudio"
+    assert report.available_models == (choice,)
+    assert report.lm_studio is not None
+    assert report.lm_studio.missing_roles == ("decision",)
+    assert "lm-studio-test-token" not in tuple(report.lm_studio.errors)
 
 
 def test_model_profile_accepts_provider_neutral_model_names() -> None:
