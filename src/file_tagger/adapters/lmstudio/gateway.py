@@ -5,8 +5,10 @@ import base64
 import hashlib
 import json
 import math
+import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any, Literal
+from contextlib import asynccontextmanager
+from typing import Any, ClassVar, Literal
 
 import httpx
 
@@ -50,6 +52,7 @@ def _profile_digest(
 
 class LMStudioGateway:
     provider = "lmstudio"
+    _model_lease_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __init__(
         self,
@@ -262,6 +265,72 @@ class LMStudioGateway:
             except Exception:
                 continue
         return tuple(models)
+
+    @classmethod
+    async def _acquire_model_lease_lock(cls) -> None:
+        while not cls._model_lease_lock.acquire(blocking=False):
+            await asyncio.sleep(0.001)
+
+    @asynccontextmanager
+    async def model_lease(
+        self,
+        model: str,
+        *,
+        context_length: int | None = None,
+        flash_attention: bool | None = None,
+    ) -> AsyncIterator[LMStudioModel]:
+        self._validate_model(model)
+        requested_model = model.strip()
+        await self._acquire_model_lease_lock()
+        owned_instance_id: str | None = None
+        primary_error: BaseException | None = None
+        try:
+            selected = next(
+                (
+                    candidate
+                    for candidate in await self.list_models()
+                    if candidate.key == requested_model
+                ),
+                None,
+            )
+            if selected is None:
+                raise ModelMissingError(
+                    f"LM Studio model is not installed: {requested_model}."
+                )
+
+            if selected.loaded_instance_ids:
+                yield selected
+                return
+
+            payload = await self.load_model(
+                requested_model,
+                context_length=context_length,
+                flash_attention=flash_attention,
+            )
+            instance_id = payload.get("instance_id")
+            if not isinstance(instance_id, str) or not instance_id.strip():
+                raise LMStudioUnavailableError(
+                    "LM Studio returned an invalid model load instance."
+                )
+            owned_instance_id = instance_id.strip()
+            leased_model = selected.model_copy(
+                update={
+                    "loaded_instances": ({"id": owned_instance_id},),
+                }
+            )
+            yield leased_model
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            try:
+                if owned_instance_id is not None:
+                    await self.unload_model(owned_instance_id)
+            except BaseException:
+                if primary_error is None:
+                    raise
+            finally:
+                self._model_lease_lock.release()
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:
         if not isinstance(instance_id, str) or not instance_id.strip():

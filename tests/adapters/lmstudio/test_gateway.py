@@ -52,6 +52,30 @@ CATALOG = {
 }
 
 
+def test_model_normalizes_loaded_instance_ids_and_ignores_malformed_entries() -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded_instances=(
+            {"id": " first "},
+            {"instance_id": "second"},
+            {"id": ""},
+            {"instance_id": 123},
+            None,
+            "not-an-instance-object",
+        ),
+    )
+
+    assert model.loaded_instance_ids == ("first", "second")
+    assert LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded_instances={"instance_id": " direct "},
+    ).loaded_instance_ids == ("direct",)
+
+
 def test_loopback_origin_and_catalog_parsing() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
@@ -76,6 +100,347 @@ def test_loopback_origin_and_catalog_parsing() -> None:
     )
     assert models[0].key == "llm-key"
     assert models[0].loaded is True
+
+
+def test_model_lease_preserves_existing_ownership_without_load_or_unload() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path != "/api/v1/models":
+            pytest.fail(f"unexpected lifecycle request: {request.url.path}")
+        return httpx.Response(200, json=CATALOG)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key") as model:
+            assert model.loaded_instance_ids == ("instance-1",)
+            seen.append("operation")
+
+    asyncio.run(use_lease())
+
+    assert seen == ["/api/v1/models", "operation"]
+
+
+def test_model_lease_loads_runs_and_unloads_owned_instance() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][0],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": " owned-instance "},
+            )
+        if request.url.path == "/api/v1/models/unload":
+            assert __import__("json").loads(request.content) == {
+                "instance_id": "owned-instance"
+            }
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "owned-instance"},
+            )
+        pytest.fail(f"unexpected request: {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key") as model:
+            assert model.key == "llm-key"
+            seen.append("operation")
+
+    asyncio.run(use_lease())
+
+    assert seen == [
+        "/api/v1/models",
+        "/api/v1/models/load",
+        "operation",
+        "/api/v1/models/unload",
+    ]
+
+
+def test_model_lease_unloads_owned_instance_when_operation_fails() -> None:
+    seen: list[str] = []
+    operation_error = RuntimeError("operation failed")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][0],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "owned-instance"},
+            )
+        if request.url.path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "owned-instance"},
+            )
+        pytest.fail(f"unexpected request: {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            raise operation_error
+
+    with pytest.raises(RuntimeError, match="operation failed") as captured:
+        asyncio.run(use_lease())
+
+    assert captured.value is operation_error
+    assert seen == [
+        "/api/v1/models",
+        "/api/v1/models/load",
+        "/api/v1/models/unload",
+    ]
+
+
+@pytest.mark.parametrize(
+    "load_payload",
+    [
+        {"status": "loaded"},
+        {"status": "loaded", "instance_id": ""},
+        {"status": "loaded", "instance_id": "   "},
+        {"status": "loaded", "instance_id": 123},
+    ],
+)
+def test_model_lease_rejects_missing_instance_id_before_claiming_ownership(
+    load_payload: dict[str, object],
+) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][0],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(200, json=load_payload)
+        pytest.fail(f"unexpected request: {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            pytest.fail("lease should not yield without an owned instance id")
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(use_lease())
+
+    assert seen == ["/api/v1/models", "/api/v1/models/load"]
+
+
+def test_model_lease_does_not_unload_when_loading_fails() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][0],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(500, json={"error": "load failed"})
+        pytest.fail(f"unexpected request: {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            pytest.fail("lease should not yield when loading fails")
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(use_lease())
+
+    assert seen == ["/api/v1/models", "/api/v1/models/load"]
+
+
+def test_model_lease_serializes_across_gateway_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+    )
+    first = LMStudioGateway()
+    second = LMStudioGateway()
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    active_leases = 0
+    max_active_leases = 0
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del model_key, kwargs
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(first, "list_models", list_models)
+    monkeypatch.setattr(second, "list_models", list_models)
+    monkeypatch.setattr(first, "load_model", load_model)
+    monkeypatch.setattr(second, "load_model", load_model)
+    monkeypatch.setattr(first, "unload_model", unload_model)
+    monkeypatch.setattr(second, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        nonlocal active_leases, max_active_leases
+
+        async def run_first() -> None:
+            nonlocal active_leases, max_active_leases
+            async with first.model_lease("llm-key"):
+                active_leases += 1
+                max_active_leases = max(max_active_leases, active_leases)
+                first_entered.set()
+                await release_first.wait()
+                active_leases -= 1
+
+        async def run_second() -> None:
+            nonlocal active_leases, max_active_leases
+            await first_entered.wait()
+            async with second.model_lease("llm-key"):
+                active_leases += 1
+                max_active_leases = max(max_active_leases, active_leases)
+                second_entered.set()
+                active_leases -= 1
+
+        first_task = asyncio.create_task(run_first())
+        await asyncio.wait_for(first_entered.wait(), timeout=0.2)
+        second_task = asyncio.create_task(run_second())
+        await asyncio.sleep(0.05)
+        assert not second_entered.is_set()
+        release_first.set()
+        await asyncio.gather(first_task, second_task)
+
+    asyncio.run(exercise())
+
+    assert second_entered.is_set()
+    assert max_active_leases == 1
+
+
+def test_model_lease_propagates_unload_failure_without_primary_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del model_key, kwargs
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        del instance_id
+        raise LMStudioUnavailableError("unload failed")
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            pass
+
+    with pytest.raises(LMStudioUnavailableError, match="unload failed"):
+        asyncio.run(use_lease())
+
+
+def test_model_lease_preserves_primary_error_when_unload_also_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+    operation_error = RuntimeError("operation failed")
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del model_key, kwargs
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        del instance_id
+        raise LMStudioUnavailableError("unload failed")
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            raise operation_error
+
+    with pytest.raises(RuntimeError, match="operation failed") as captured:
+        asyncio.run(use_lease())
+
+    assert captured.value is operation_error
 
 
 @pytest.mark.parametrize(

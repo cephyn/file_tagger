@@ -1,3 +1,4 @@
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,6 +18,34 @@ class LMStudioModel(BaseModel):
     format: str | None = None
     variant: str | None = None
     dimensions: int | None = Field(default=None, gt=0)
+
+    @property
+    def loaded_instance_ids(self) -> tuple[str, ...]:
+        identifiers: list[str] = []
+        seen: set[str] = set()
+
+        def visit(entry: Any) -> None:
+            if isinstance(entry, Mapping):
+                for field in ("id", "instance_id"):
+                    value = entry.get(field)
+                    if isinstance(value, str) and value.strip():
+                        identifier = value.strip()
+                        if identifier not in seen:
+                            seen.add(identifier)
+                            identifiers.append(identifier)
+                        return
+                for value in entry.values():
+                    if isinstance(value, (Mapping, list, tuple)):
+                        visit(value)
+                return
+            if isinstance(entry, Sequence) and not isinstance(
+                entry, (str, bytes, bytearray)
+            ):
+                for value in entry:
+                    visit(value)
+
+        visit(self.loaded_instances)
+        return tuple(identifiers)
 
     @property
     def loaded(self) -> bool:
