@@ -22,6 +22,7 @@ from .adapters.gemini.gateway import (
     GEMINI_GENERATION_MODEL,
     GeminiGateway,
 )
+from .adapters.lmstudio.gateway import LMStudioGateway
 from .adapters.ollama.gateway import OllamaGateway
 from .extraction.docling_adapter import DoclingAdapter
 from .gemini.readiness import GeminiReadinessService
@@ -41,6 +42,7 @@ from .domain.contracts import ModelProfile
 from .domain.errors import ModelRecommendationError
 from .ollama.model_recommender import ModelRecommendation, recommend_models
 from .ollama.readiness import OllamaReadinessService, ReadinessReport, RequiredModels
+from .lmstudio.readiness import LMStudioReadinessService
 from .persistence.models import File, FileTag, Tag
 from .persistence.vector_cleanup import delete_file_embeddings
 from .rag.planner import SearchPlan
@@ -107,6 +109,28 @@ class _FreshOllamaEmbeddingGateway:
             await gateway.close()
 
 
+class _FreshLMStudioEmbeddingGateway:
+    """Keep LM Studio embedding calls on a gateway bound to the current event loop."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:1234",
+        api_token: str | None = None,
+    ) -> None:
+        self._base_url = base_url
+        self._api_token = api_token
+
+    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+        gateway = LMStudioGateway(
+            self._base_url,
+            api_token=self._api_token,
+        )
+        try:
+            return await gateway.embed(*args, **kwargs)
+        finally:
+            await gateway.close()
+
+
 class _FreshGeminiEmbeddingGateway:
     """Create and close one Gemini gateway per event-loop invocation."""
 
@@ -143,13 +167,17 @@ class ModernRuntime:
         self.sqlite_migration = sqlite_migration
         self.config_migration = config_migration
         self._config = config
-        self._active_provider = "ollama"
+        self._active_provider = "lmstudio"
         self._gemini_api_key: str | None = None
+        self._lmstudio_base_url = "http://127.0.0.1:1234"
+        self._lmstudio_api_token: str | None = None
         get_provider = getattr(config, "get_ai_provider", None)
         if callable(get_provider):
             try:
                 provider = get_provider()
-                if provider in ("ollama", "gemini"):
+                if provider == "ollama":
+                    provider = "lmstudio"
+                if provider in ("lmstudio", "gemini"):
                     self._active_provider = provider
             except Exception:
                 pass
@@ -159,6 +187,22 @@ class ModernRuntime:
                 key = get_key()
                 if isinstance(key, str) and key.strip():
                     self._gemini_api_key = key.strip()
+            except Exception:
+                pass
+        get_lm_url = getattr(config, "get_lmstudio_base_url", None)
+        if callable(get_lm_url):
+            try:
+                lm_url = get_lm_url()
+                if isinstance(lm_url, str) and lm_url.strip():
+                    self._lmstudio_base_url = lm_url.strip()
+            except Exception:
+                pass
+        get_lm_token = getattr(config, "get_lmstudio_api_token", None)
+        if callable(get_lm_token):
+            try:
+                lm_token = get_lm_token()
+                if isinstance(lm_token, str) and lm_token.strip():
+                    self._lmstudio_api_token = lm_token.strip()
             except Exception:
                 pass
         self._model_readiness: ReadinessReport | None = None
@@ -382,7 +426,7 @@ class ModernRuntime:
         thread = threading.Thread(
             target=self._initialize_readiness,
             args=(generation, provider_generation, completion, on_complete),
-            name="file-tagger-ollama-readiness",
+            name="file-tagger-provider-readiness",
             daemon=True,
         )
         with self._lock:
@@ -406,14 +450,62 @@ class ModernRuntime:
         self,
         provider: str,
         gemini_api_key: str | None = None,
+        *,
+        lmstudio_base_url: str | None = None,
+        lmstudio_api_token: str | None = None,
     ) -> Future[ReadinessReport | None]:
         normalized = provider.strip().lower() if isinstance(provider, str) else ""
-        if normalized not in ("ollama", "gemini"):
-            raise ValueError("Provider must be 'ollama' or 'gemini'.")
+        if normalized == "ollama":
+            normalized = "lmstudio"
+        if normalized not in ("lmstudio", "gemini"):
+            raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
 
         set_provider = getattr(self._config, "set_ai_provider", None)
         if callable(set_provider) and not set_provider(normalized):
-            raise ValueError("Provider must be 'ollama' or 'gemini'.")
+            raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
+
+        lmstudio_url_to_store: str | None = None
+        if normalized == "lmstudio":
+            if isinstance(lmstudio_base_url, str) and lmstudio_base_url.strip():
+                lmstudio_url_to_store = lmstudio_base_url.strip()
+                set_url = getattr(self._config, "set_lmstudio_base_url", None)
+                if callable(set_url):
+                    set_url(lmstudio_url_to_store)
+            else:
+                get_url = getattr(self._config, "get_lmstudio_base_url", None)
+                if callable(get_url):
+                    try:
+                        stored = get_url()
+                        if isinstance(stored, str) and stored.strip():
+                            lmstudio_url_to_store = stored.strip()
+                    except Exception:
+                        pass
+                lmstudio_url_to_store = (
+                    lmstudio_url_to_store or self._lmstudio_base_url
+                )
+
+            lmstudio_token_to_store: str | None = None
+            if lmstudio_api_token is None:
+                get_token = getattr(self._config, "get_lmstudio_api_token", None)
+                if callable(get_token):
+                    try:
+                        stored = get_token()
+                        if isinstance(stored, str) and stored.strip():
+                            lmstudio_token_to_store = stored.strip()
+                    except Exception:
+                        pass
+                lmstudio_token_to_store = (
+                    lmstudio_token_to_store or self._lmstudio_api_token
+                )
+            else:
+                lmstudio_token_to_store = (
+                    lmstudio_api_token.strip()
+                    if lmstudio_api_token.strip()
+                    else None
+                )
+                set_token = getattr(self._config, "set_lmstudio_api_token", None)
+                if callable(set_token):
+                    set_token(lmstudio_token_to_store)
 
         key_to_store: str | None = None
         if isinstance(gemini_api_key, str) and gemini_api_key.strip():
@@ -447,6 +539,10 @@ class ModernRuntime:
             )
             self._active_provider = normalized
             self._gemini_api_key = key_to_store
+            if normalized == "lmstudio":
+                if lmstudio_url_to_store:
+                    self._lmstudio_base_url = lmstudio_url_to_store
+                self._lmstudio_api_token = lmstudio_token_to_store
             self.required_models = None
             self._indexing_service = None
             self._indexing_service_generation = 0
@@ -496,16 +592,16 @@ class ModernRuntime:
         allowed_roles = {"embedding", "decision", "generation"}
         unknown_roles = set(selections).difference(allowed_roles)
         if unknown_roles:
-            raise ValueError(f"Unknown Ollama model roles: {sorted(unknown_roles)}")
+            raise ValueError(f"Unknown LM Studio model roles: {sorted(unknown_roles)}")
 
         with self._lock:
             updated = dict(self._model_overrides)
             report = self.readiness
             catalog = {
                 role: {
-                    profile.model
-                    for profile in report.profiles
-                    if profile.role == role
+                    choice.model
+                    for choice in report.available_models
+                    if choice.role == role
                 }
                 for role in allowed_roles
             } if report is not None else {}
@@ -538,12 +634,23 @@ class ModernRuntime:
             else {}
         )
         base_models.update(updated)
-        selected = (
-            RequiredModels.model_validate(base_models)
-            if set(base_models) == allowed_roles
-            else None
+        selected = RequiredModels.model_validate(
+            {
+                role: base_models.get(role)
+                for role in allowed_roles
+            }
         )
-        self._save_model_overrides(updated)
+        set_models = getattr(self._config, "set_lmstudio_models", None)
+        if callable(set_models):
+            set_models(
+                {
+                    "inference": updated.get("generation"),
+                    "decision": updated.get("decision"),
+                    "embedding": updated.get("embedding"),
+                }
+            )
+        else:
+            self._save_model_overrides(updated)
         with self._lock:
             self._provider_generation += 1
             self._model_overrides = updated
@@ -570,6 +677,8 @@ class ModernRuntime:
         with self._lock:
             provider = self._active_provider
             gemini_api_key = self._gemini_api_key
+            lmstudio_base_url = self._lmstudio_base_url
+            lmstudio_api_token = self._lmstudio_api_token
         try:
             if provider == "gemini":
                 required = RequiredModels(
@@ -596,32 +705,37 @@ class ModernRuntime:
                         GeminiReadinessService(gateway, gemini_api_key).check(required)
                     )
             else:
-                gateway = OllamaGateway()
-                hardware = profile_hardware()
                 with self._lock:
                     overrides = dict(self._model_overrides)
-                try:
-                    recommendation = recommend_models(
-                        hardware,
-                        embedding_override=overrides.get("embedding"),
-                        decision_override=overrides.get("decision"),
-                        generation_override=overrides.get("generation"),
-                    )
-                except ModelRecommendationError:
-                    recommendation = recommend_models(hardware)
-                recommended = _required_models(recommendation).as_mapping()
-                recommended.update(overrides)
-                required = RequiredModels.model_validate(recommended)
-                report = asyncio.run(
-                    self._check_readiness(gateway, required)
-                ).model_copy(
-                    update={
-                        "provider": "ollama",
-                        "hardware": hardware,
-                        "recommendation": recommendation,
-                        "selected_models": required,
-                    }
+                gateway = LMStudioGateway(
+                    lmstudio_base_url,
+                    api_token=lmstudio_api_token,
                 )
+                selections = {
+                    "generation": overrides.get("generation"),
+                    "decision": overrides.get("decision"),
+                    "embedding": overrides.get("embedding"),
+                }
+                get_models = getattr(self._config, "get_lmstudio_models", None)
+                if callable(get_models):
+                    try:
+                        persisted = get_models()
+                        if isinstance(persisted, Mapping):
+                            selections = {
+                                "generation": persisted.get(
+                                    "generation",
+                                    persisted.get("inference"),
+                                ),
+                                "decision": persisted.get("decision"),
+                                "embedding": persisted.get("embedding"),
+                            }
+                    except Exception:
+                        pass
+                required_for_check = RequiredModels.model_validate(selections)
+                report = asyncio.run(
+                    self._check_readiness(gateway, required_for_check)
+                )
+                required = report.selected_models or RequiredModels()
 
             embedding_profile = report.selected_profile("embedding")
             if (
@@ -643,7 +757,10 @@ class ModernRuntime:
                             generation_gateway = None
                 else:
                     try:
-                        generation_gateway = OllamaGateway()
+                        generation_gateway = LMStudioGateway(
+                            lmstudio_base_url,
+                            api_token=lmstudio_api_token,
+                        )
                     except Exception:
                         generation_gateway = None
             if embedding_profile is not None and self.session_factory is not None:
@@ -652,7 +769,10 @@ class ModernRuntime:
                         gemini_api_key or ""
                     )
                 else:
-                    embedding_gateway = _FreshOllamaEmbeddingGateway()
+                    embedding_gateway = _FreshLMStudioEmbeddingGateway(
+                        lmstudio_base_url,
+                        lmstudio_api_token,
+                    )
                 indexing_service = IndexingService(
                     IndexingRepository(self.session_factory),
                     DoclingAdapter(
@@ -677,8 +797,14 @@ class ModernRuntime:
                             decision_gateway = None
                 else:
                     try:
-                        candidate_gateway = OllamaGateway()
-                        decision_gateway = OllamaGateway()
+                        candidate_gateway = LMStudioGateway(
+                            lmstudio_base_url,
+                            api_token=lmstudio_api_token,
+                        )
+                        decision_gateway = LMStudioGateway(
+                            lmstudio_base_url,
+                            api_token=lmstudio_api_token,
+                        )
                     except Exception:
                         candidate_gateway = None
                         decision_gateway = None
@@ -866,50 +992,56 @@ class ModernRuntime:
         return self.paths.config_dir / "ollama-models.json"
 
     def _load_model_overrides(self) -> dict[str, str]:
-        path = self._model_overrides_path
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            models = payload.get("models", payload)
-        except (OSError, AttributeError, TypeError, ValueError, json.JSONDecodeError):
+        get_models = getattr(self._config, "get_lmstudio_models", None)
+        if callable(get_models):
+            try:
+                models = get_models()
+            except Exception:
+                models = {}
+        else:
+            models = {}
+        if not isinstance(models, Mapping):
             return {}
-        if not isinstance(models, dict):
-            return {}
-        allowed_roles = {"embedding", "decision", "generation"}
         loaded: dict[str, str] = {}
-        for role, model in models.items():
-            if role not in allowed_roles or not isinstance(model, str) or not model:
-                continue
-            if any(
-                marker in model.lower()
-                for marker in (":cloud", "-cloud", "cloud:", ".cloud")
-            ):
-                continue
-            loaded[role] = model
+        generation = models.get("generation", models.get("inference"))
+        if isinstance(generation, str) and generation.strip():
+            loaded["generation"] = generation.strip()
+        decision = models.get("decision")
+        if isinstance(decision, str) and decision.strip():
+            loaded["decision"] = decision.strip()
+        embedding = models.get("embedding")
+        if isinstance(embedding, str) and embedding.strip():
+            loaded["embedding"] = embedding.strip()
         return loaded
 
     def _save_model_overrides(self, models: Mapping[str, str]) -> None:
-        self.paths.config_dir.mkdir(parents=True, exist_ok=True)
-        path = self._model_overrides_path
-        replacement = path.with_suffix(f"{path.suffix}.tmp")
-        replacement.write_text(
-            json.dumps(
-                {"version": 1, "models": dict(models)},
-                indent=2,
-                sort_keys=True,
-            ),
-            encoding="utf-8",
-        )
-        os.replace(replacement, path)
+        set_models = getattr(self._config, "set_lmstudio_models", None)
+        if callable(set_models):
+            set_models(
+                {
+                    "inference": models.get("generation"),
+                    "decision": models.get("decision"),
+                    "embedding": models.get("embedding"),
+                }
+            )
 
     async def _check_readiness(
         self,
-        gateway: OllamaGateway,
-        required: RequiredModels,
+        gateway: LMStudioGateway,
+        selections: Mapping[str, str | None] | RequiredModels,
     ) -> ReadinessReport:
+        normalized = (
+            selections.as_mapping()
+            if isinstance(selections, RequiredModels)
+            else dict(selections)
+        )
         if self.session_factory is None:
-            raise ModernIndexingUnavailable("The modern database is unavailable.")
+            return await LMStudioReadinessService(gateway).check(normalized)
         with self.session_factory.begin() as session:
-            return await OllamaReadinessService(gateway, session=session).check(required)
+            return await LMStudioReadinessService(
+                gateway,
+                session=session,
+            ).check(normalized)
 
     def index_file(self, file_path: str | Path) -> IndexingResult:
         service = self._require_indexing_service()
@@ -1167,7 +1299,13 @@ class ModernRuntime:
                     )
                 gateway = GeminiGateway(gemini_api_key)
             else:
-                gateway = OllamaGateway()
+                with self._lock:
+                    lmstudio_base_url = self._lmstudio_base_url
+                    lmstudio_api_token = self._lmstudio_api_token
+                gateway = LMStudioGateway(
+                    lmstudio_base_url,
+                    api_token=lmstudio_api_token,
+                )
         if embedding_gateway is None:
             if provider == "gemini":
                 if not gemini_api_key:
@@ -1176,7 +1314,13 @@ class ModernRuntime:
                     )
                 embedding_gateway = _FreshGeminiEmbeddingGateway(gemini_api_key)
             else:
-                embedding_gateway = _FreshOllamaEmbeddingGateway()
+                with self._lock:
+                    lmstudio_base_url = self._lmstudio_base_url
+                    lmstudio_api_token = self._lmstudio_api_token
+                embedding_gateway = _FreshLMStudioEmbeddingGateway(
+                    lmstudio_base_url,
+                    lmstudio_api_token,
+                )
         rag = RagService(
             search=search,
             gateway=gateway,

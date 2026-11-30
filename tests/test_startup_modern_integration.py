@@ -105,10 +105,21 @@ class ReloadableConfig:
 
 
 class ProviderConfig:
-    def __init__(self, paths, *, provider="ollama", api_key=None) -> None:
+    def __init__(
+        self,
+        paths,
+        *,
+        provider="lmstudio",
+        api_key=None,
+        lmstudio_base_url="http://127.0.0.1:1234",
+        lmstudio_api_token=None,
+    ) -> None:
         self.paths = paths
         self.provider = provider
         self.api_key = api_key
+        self.lmstudio_base_url = lmstudio_base_url
+        self.lmstudio_api_token = lmstudio_api_token
+        self.lmstudio_models: dict[str, str | None] = {}
 
     def reload_after_migration(self) -> None:
         return None
@@ -117,10 +128,28 @@ class ProviderConfig:
         return self.provider
 
     def set_ai_provider(self, provider: str) -> bool:
-        if provider not in ("ollama", "gemini"):
+        if provider not in ("lmstudio", "gemini"):
             return False
         self.provider = provider
         return True
+
+    def get_lmstudio_base_url(self) -> str:
+        return self.lmstudio_base_url
+
+    def set_lmstudio_base_url(self, base_url: str) -> None:
+        self.lmstudio_base_url = base_url
+
+    def get_lmstudio_api_token(self) -> str | None:
+        return self.lmstudio_api_token
+
+    def set_lmstudio_api_token(self, api_token: str | None) -> None:
+        self.lmstudio_api_token = api_token
+
+    def get_lmstudio_models(self) -> dict[str, str | None]:
+        return dict(self.lmstudio_models)
+
+    def set_lmstudio_models(self, models: dict[str, str | None]) -> None:
+        self.lmstudio_models = dict(models)
 
     def get_gemini_api_key(self) -> str | None:
         return self.api_key
@@ -201,6 +230,63 @@ def test_apply_provider_replaces_gemini_key_and_restarts_readiness(
     assert returned is completion
     assert runtime.active_provider == "gemini"
     assert config.api_key == "new-key"
+
+
+def test_apply_lmstudio_provider_persists_base_and_token(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(
+        paths,
+        provider="gemini",
+        lmstudio_base_url="http://127.0.0.1:1234",
+        lmstudio_api_token="old-token",
+    )
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    returned = runtime.apply_provider(
+        "lmstudio",
+        lmstudio_base_url="http://localhost:1234",
+        lmstudio_api_token="new-token",
+    )
+
+    assert returned is completion
+    assert runtime.active_provider == "lmstudio"
+    assert config.provider == "lmstudio"
+    assert config.lmstudio_base_url == "http://localhost:1234"
+    assert config.lmstudio_api_token == "new-token"
+
+
+def test_apply_model_selections_persists_role_choices(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    runtime.readiness = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        available_models=(),
+    )
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    returned = runtime.apply_model_selections(
+        {
+            "generation": "llm-key",
+            "decision": "decision-key",
+            "embedding": "embedding-key",
+        }
+    )
+
+    assert returned is completion
+    assert config.lmstudio_models["inference"] == "llm-key"
+    assert config.lmstudio_models["decision"] == "decision-key"
+    assert config.lmstudio_models["embedding"] == "embedding-key"
 
 
 def test_provider_switch_cancels_old_index_request(
@@ -1243,7 +1329,12 @@ def test_runtime_persists_model_selections_and_refreshes(
     tmp_path, monkeypatch
 ) -> None:
     paths = _paths(tmp_path, monkeypatch)
-    runtime = ModernRuntime(paths, object())  # type: ignore[arg-type]
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(
+        paths,
+        object(),  # type: ignore[arg-type]
+        config=config,
+    )
     refreshed: list[RequiredModels | None] = []
     profiles = (
         ModelProfile(
@@ -1297,7 +1388,11 @@ def test_runtime_persists_model_selections_and_refreshes(
         decision="tev1:4b",
         generation="gemma4:e2b",
     )
-    restarted = ModernRuntime(paths, object())  # type: ignore[arg-type]
+    restarted = ModernRuntime(
+        paths,
+        object(),  # type: ignore[arg-type]
+        config=config,
+    )
 
     assert refreshed == [
         RequiredModels(
@@ -2091,6 +2186,11 @@ def test_runtime_readiness_completion_ignores_stale_overlapping_result(
 
     async def check_readiness(gateway, required):
         nonlocal call_count
+        required = RequiredModels(
+            embedding=required.embedding or "embedding-key",
+            decision=required.decision or "decision-key",
+            generation=required.generation or "generation-key",
+        )
         call_index = call_count
         call_count += 1
         started[call_index].set()
@@ -2100,7 +2200,7 @@ def test_runtime_readiness_completion_ignores_stale_overlapping_result(
             profiles=(
                 ModelProfile(
                     role="embedding",
-                    model=required.embedding,
+                    model=required.embedding or "embedding-key",
                     digest=f"embedding-{call_index}",
                     context_length=8192,
                     dimensions=768,
@@ -2180,6 +2280,11 @@ def test_overlapping_readiness_only_recovers_published_service(
 
     async def check_readiness(gateway, required):
         nonlocal call_count
+        required = RequiredModels(
+            embedding=required.embedding or "embedding-key",
+            decision=required.decision or "decision-key",
+            generation=required.generation or "generation-key",
+        )
         call_index = call_count
         call_count += 1
         started[call_index].set()
@@ -2189,7 +2294,7 @@ def test_overlapping_readiness_only_recovers_published_service(
             profiles=(
                 ModelProfile(
                     role="embedding",
-                    model=required.embedding,
+                    model=required.embedding or "embedding-key",
                     digest=f"embedding-{call_index}",
                     context_length=8192,
                     dimensions=768,
@@ -2255,12 +2360,17 @@ def test_slow_recovery_does_not_hold_modern_runtime_lock(
     )
 
     async def check_readiness(gateway, required):
+        required = RequiredModels(
+            embedding=required.embedding or "embedding-key",
+            decision=required.decision or "decision-key",
+            generation=required.generation or "generation-key",
+        )
         return ReadinessReport(
             ready=True,
             profiles=(
                 ModelProfile(
                     role="embedding",
-                    model=required.embedding,
+                    model=required.embedding or "embedding-key",
                     digest="embedding",
                     context_length=8192,
                     dimensions=768,
