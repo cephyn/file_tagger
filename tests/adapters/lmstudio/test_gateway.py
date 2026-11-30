@@ -140,6 +140,102 @@ def test_unload_model_rejects_blank_instance_id_without_request(
     assert seen == []
 
 
+@pytest.mark.parametrize(
+    "response_payload",
+    [
+        {},
+        {"instance_id": ""},
+        {"instance_id": "   "},
+        {"instance_id": 123},
+    ],
+)
+def test_unload_model_rejects_malformed_response(
+    response_payload: dict[str, object],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=response_payload)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
+
+def test_unload_model_rejects_mismatched_instance_id() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={"instance_id": "instance-b", "status": "unloaded"},
+        )
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [401, 403],
+)
+def test_unload_model_authentication_errors_are_translated(
+    status_code: int,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(status_code, json={"error": "sensitive"})
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioAuthenticationError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
+
+def test_unload_model_timeout_is_translated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        raise httpx.TimeoutException("slow server")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioTimeoutError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
+
+def test_unload_model_connection_error_is_translated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
+
+def test_unload_model_non_2xx_response_is_translated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(500, json={"error": "sensitive"})
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.unload_model("instance-a"))
+
 def test_optional_bearer_header_and_no_token_header() -> None:
     seen: list[httpx.Request] = []
 

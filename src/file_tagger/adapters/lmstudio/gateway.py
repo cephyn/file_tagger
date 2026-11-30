@@ -268,7 +268,8 @@ class LMStudioGateway:
             raise ModelMissingError(
                 "An LM Studio model instance identifier is required."
             )
-        payload = {"instance_id": instance_id.strip()}
+        requested_instance_id = instance_id.strip()
+        payload = {"instance_id": requested_instance_id}
 
         try:
             response = await self._client.post(
@@ -313,6 +314,15 @@ class LMStudioGateway:
         if not isinstance(payload, dict):
             raise LMStudioUnavailableError(
                 "LM Studio returned malformed model unload JSON."
+            )
+        response_instance_id = payload.get("instance_id")
+        if (
+            not isinstance(response_instance_id, str)
+            or not response_instance_id.strip()
+            or response_instance_id.strip() != requested_instance_id
+        ):
+            raise LMStudioUnavailableError(
+                "LM Studio returned an invalid model unload instance."
             )
         return payload
 
