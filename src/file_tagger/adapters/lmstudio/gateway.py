@@ -263,6 +263,59 @@ class LMStudioGateway:
                 continue
         return tuple(models)
 
+    async def unload_model(self, instance_id: str) -> dict[str, Any]:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise ModelMissingError(
+                "An LM Studio model instance identifier is required."
+            )
+        payload = {"instance_id": instance_id.strip()}
+
+        try:
+            response = await self._client.post(
+                self._url("/api/v1/models/unload"),
+                json=payload,
+                headers=self._headers(),
+            )
+        except (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(
+                exc,
+                operation="LM Studio model unload",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio model unload authentication failed."
+            )
+        if status_code == 404:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload endpoint is unavailable."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload request failed."
+            )
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed model unload JSON."
+            ) from None
+        if not isinstance(payload, dict):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed model unload JSON."
+            )
+        return payload
+
     async def list_models(self) -> tuple[LMStudioModel, ...]:
         try:
             response = await self._client.get(

@@ -78,6 +78,68 @@ def test_loopback_origin_and_catalog_parsing() -> None:
     assert models[0].loaded is True
 
 
+@pytest.mark.parametrize(
+    ("api_token", "expected_authorization"),
+    [
+        ("test-token", "Bearer test-token"),
+        (None, None),
+    ],
+)
+def test_unload_model_posts_native_unload_endpoint(
+    api_token: str | None,
+    expected_authorization: str | None,
+) -> None:
+    seen: list[httpx.Request] = []
+    response_payload = {
+        "instance_id": "instance-a",
+        "status": "unloaded",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=response_payload)
+
+    gateway = LMStudioGateway(
+        "http://localhost:1235/v1",
+        api_token=api_token,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    result = asyncio.run(gateway.unload_model("  instance-a  "))
+
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/api/v1/models/unload"
+    assert __import__("json").loads(seen[0].content) == {
+        "instance_id": "instance-a"
+    }
+    assert seen[0].headers.get("Authorization") == expected_authorization
+    assert result == response_payload
+
+
+@pytest.mark.parametrize("instance_id", ["", "   "])
+def test_unload_model_rejects_blank_instance_id_without_request(
+    instance_id: str,
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"instance_id": instance_id})
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(ModelMissingError):
+        asyncio.run(gateway.unload_model(instance_id))
+
+    assert seen == []
+
+
 def test_optional_bearer_header_and_no_token_header() -> None:
     seen: list[httpx.Request] = []
 
