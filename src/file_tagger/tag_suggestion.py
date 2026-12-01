@@ -66,7 +66,7 @@ _STRUCTURED_TEXT_SUBTYPES = frozenset(
     {"calendar", "html", "rtf", "sgml", "xml"}
 )
 TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v1"
-RUNTIME_READINESS_WAIT_SECONDS = 300.0
+FIRST_USE_READINESS_WAIT_SECONDS = 2.0
 
 
 def _existing_tag_names(db_session: Any) -> tuple[str, ...]:
@@ -338,7 +338,37 @@ class TagSuggester:
             if selected_cache is None:
                 cache_session = search_session
                 selected_cache = DatabaseTagRecommendationCache(cache_session)
-            if self.modern_runtime is not None:
+            runtime_configuration = _runtime_readiness_configuration(
+                self.modern_runtime
+            )
+            if self.modern_runtime is not None and runtime_configuration is None:
+                snapshot = getattr(
+                    self.modern_runtime,
+                    "readiness_snapshot",
+                    None,
+                )
+                if snapshot is not None:
+                    raise ValueError(
+                        "Modern runtime readiness snapshot is stale or "
+                        "incomplete after provider/model generation changes."
+                    )
+                readiness_thread = getattr(
+                    self.modern_runtime,
+                    "_readiness_thread",
+                    None,
+                )
+                is_alive = getattr(readiness_thread, "is_alive", None)
+                readiness_is_active = (
+                    callable(is_alive) and bool(is_alive())
+                )
+                if not readiness_is_active:
+                    start_readiness = getattr(
+                        self.modern_runtime,
+                        "start_readiness",
+                        None,
+                    )
+                    if callable(start_readiness):
+                        start_readiness()
                 wait_for_readiness = getattr(
                     self.modern_runtime,
                     "wait_for_readiness",
@@ -346,57 +376,29 @@ class TagSuggester:
                 )
                 if callable(wait_for_readiness):
                     wait_for_readiness(
-                        timeout_seconds=RUNTIME_READINESS_WAIT_SECONDS
+                        timeout_seconds=FIRST_USE_READINESS_WAIT_SECONDS
                     )
-                candidate_model = _runtime_selected_model(
-                    self.modern_runtime,
-                    "generation",
+                runtime_configuration = _runtime_readiness_configuration(
+                    self.modern_runtime
                 )
-                decision_model = _runtime_selected_model(
-                    self.modern_runtime,
-                    "decision",
-                )
-                if candidate_model is None or decision_model is None:
-                    readiness_thread = getattr(
-                        self.modern_runtime,
-                        "_readiness_thread",
-                        None,
-                    )
-                    is_alive = getattr(readiness_thread, "is_alive", None)
-                    readiness_is_active = (
-                        callable(is_alive) and bool(is_alive())
-                    )
-                    start_readiness = getattr(
-                        self.modern_runtime,
-                        "start_readiness",
-                        None,
-                    )
-                    if callable(start_readiness) and not readiness_is_active:
-                        start_readiness()
-                        if callable(wait_for_readiness):
-                            wait_for_readiness(
-                                timeout_seconds=RUNTIME_READINESS_WAIT_SECONDS
-                            )
-                        candidate_model = _runtime_selected_model(
-                            self.modern_runtime,
-                            "generation",
-                        )
-                        decision_model = _runtime_selected_model(
-                            self.modern_runtime,
-                            "decision",
-                        )
-            else:
+                if runtime_configuration is None:
+                    raise ValueError(_runtime_selection_error(self.modern_runtime))
+            if runtime_configuration is None:
                 candidate_model = None
                 decision_model = None
-            embedding_profile = _runtime_embedding_profile(self.modern_runtime)
-            candidate_model_digest = _runtime_model_digest(
-                self.modern_runtime,
-                "generation",
-            )
-            decision_model_digest = _runtime_model_digest(
-                self.modern_runtime,
-                "decision",
-            )
+                candidate_model_digest = None
+                decision_model_digest = None
+                embedding_profile = _runtime_embedding_profile(
+                    self.modern_runtime
+                )
+            else:
+                (
+                    candidate_model,
+                    decision_model,
+                    embedding_profile,
+                    candidate_model_digest,
+                    decision_model_digest,
+                ) = runtime_configuration
             if self.modern_runtime is None:
                 service = CandidateService(
                     HybridSearch(
@@ -754,6 +756,98 @@ class TagSuggester:
         except Exception as e:
             print(f"Error suggesting tags for {file_path}: {str(e)}")
             return {}
+
+
+def _runtime_readiness_configuration(
+    runtime: Any | None,
+) -> tuple[
+    str,
+    str,
+    ModelProfile | None,
+    str | None,
+    str | None,
+] | None:
+    if runtime is None:
+        return None
+
+    snapshot = getattr(runtime, "readiness_snapshot", _MISSING_RUNTIME_VALUE)
+    if snapshot is not _MISSING_RUNTIME_VALUE and snapshot is not None:
+        report = getattr(snapshot, "report", None)
+        if report is None or not getattr(report, "ready", False):
+            return None
+        snapshot_provider = getattr(snapshot, "provider", None)
+        provider = _runtime_provider(runtime)
+        if (
+            not isinstance(snapshot_provider, str)
+            or snapshot_provider.strip().casefold() != provider
+        ):
+            return None
+        provider_generation = getattr(runtime, "provider_generation", None)
+        snapshot_provider_generation = getattr(
+            snapshot,
+            "provider_generation",
+            None,
+        )
+        if (
+            isinstance(provider_generation, int)
+            and snapshot_provider_generation != provider_generation
+        ):
+            return None
+        selection_generation = getattr(
+            runtime,
+            "lmstudio_selections_generation",
+            None,
+        )
+        snapshot_selection_generation = getattr(
+            snapshot,
+            "selection_generation",
+            None,
+        )
+        if (
+            isinstance(selection_generation, int)
+            and snapshot_selection_generation != selection_generation
+        ):
+            return None
+        candidate_profile = report.selected_profile("generation")
+        decision_profile = report.selected_profile("decision")
+        embedding_profile = report.selected_profile("embedding")
+        if (
+            candidate_profile is None
+            or decision_profile is None
+            or not isinstance(candidate_profile, ModelProfile)
+            or not isinstance(decision_profile, ModelProfile)
+        ):
+            return None
+        if (
+            embedding_profile is not None
+            and not isinstance(embedding_profile, ModelProfile)
+        ):
+            return None
+        return (
+            candidate_profile.model,
+            decision_profile.model,
+            embedding_profile,
+            candidate_profile.digest,
+            decision_profile.digest,
+        )
+
+    if snapshot is not _MISSING_RUNTIME_VALUE:
+        return None
+    report = getattr(runtime, "readiness", None)
+    candidate_model = _runtime_selected_model(runtime, "generation")
+    decision_model = _runtime_selected_model(runtime, "decision")
+    if candidate_model is None or decision_model is None:
+        return None
+    embedding_profile = _runtime_embedding_profile(runtime)
+    candidate_digest = _runtime_model_digest(runtime, "generation")
+    decision_digest = _runtime_model_digest(runtime, "decision")
+    return (
+        candidate_model,
+        decision_model,
+        embedding_profile,
+        candidate_digest,
+        decision_digest,
+    )
 
 
 def _runtime_provider(runtime: Any | None) -> str | None:

@@ -47,6 +47,7 @@ from file_tagger.tagging.candidate_service import (
     recommend_tags,
     recommend_tags_async,
 )
+from file_tagger.modern_context import ReadinessSnapshot
 
 
 class FakeSearch:
@@ -1443,11 +1444,331 @@ def test_production_tag_suggester_uses_runtime_selected_embedding_profile(
     assert [call["model"] for call in gateway.decision_calls] == ["decision-a"]
 
 
-def test_production_tag_suggester_retries_runtime_readiness_once(
+def test_production_tag_suggester_cache_hit_does_not_wait_during_active_readiness(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "cached-during-readiness.txt"
+    source.write_text("cached document", encoding="utf-8")
+    file_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    document_state = (
+        "Filename: cached-during-readiness.txt\n"
+        "Type: text/plain\n"
+        "Size: 15 bytes\n"
+        "Content sample:\n"
+        "cached document"
+    )
+    generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:candidate-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(generation_profile, decision_profile),
+        selected_models=RequiredModels(
+            embedding=None,
+            decision="decision-a",
+            generation="candidate-a",
+        ),
+    )
+    snapshot = ReadinessSnapshot(
+        report=report,
+        provider="lmstudio",
+        provider_generation=7,
+        selection_generation=11,
+    )
+
+    class ActiveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    class CacheRuntime:
+        session_factory = factory
+        readiness_snapshot = snapshot
+        readiness = report
+        candidate_model = "candidate-a"
+        decision_model = "decision-a"
+        embedding_profile = None
+        active_provider = "lmstudio"
+        provider_generation = 7
+        lmstudio_selections_generation = 11
+        _readiness_thread = ActiveThread()
+
+        def __init__(self) -> None:
+            self.wait_for_readiness_calls: list[float] = []
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            self.wait_for_readiness_calls.append(timeout_seconds)
+            return report
+
+    runtime = CacheRuntime()
+    cache = InMemoryTagRecommendationCache()
+    cache.store(
+        CachedTagRecommendations(
+            file_path=str(source.absolute()),
+            file_hash=file_hash,
+            document_state_digest=hashlib.sha256(
+                document_state.encode("utf-8")
+            ).hexdigest(),
+            extraction_version="tag-suggestion-state-v1",
+            candidate_model_digest=generation_profile.digest,
+            decision_model_digest=decision_profile.digest,
+            candidate_set_digest=_candidate_set_digest(()),
+            max_candidates=24,
+            confirmation_threshold=0.7,
+            decisions=(TagDecision(tag="cached", decision="accept", confidence=0.95),),
+        )
+    )
+    gateway = FakeGateway(["must-not-infer"])
+    assert cache.lookup(
+        file_hash,
+        file_path=str(source.absolute()),
+        document_state_digest=hashlib.sha256(
+            document_state.encode("utf-8")
+        ).hexdigest(),
+        extraction_version="tag-suggestion-state-v1",
+        candidate_model_digest=generation_profile.digest,
+        decision_model_digest=decision_profile.digest,
+        candidate_set_digest=_candidate_set_digest(()),
+        max_candidates=24,
+        confirmation_threshold=0.7,
+    ) is not None
+
+    result = TagSuggester(
+        SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+        gateway=gateway,
+        cache=cache,
+        modern_runtime=runtime,
+    ).recommend_tags_for_file(str(source))
+
+    assert [decision.tag for decision in result.decisions] == ["cached"]
+    assert runtime.wait_for_readiness_calls == []
+    assert gateway.chat_calls == []
+    assert gateway.decision_calls == []
+
+
+def test_production_tag_suggester_cache_miss_waits_once_with_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import (
+        FIRST_USE_READINESS_WAIT_SECONDS,
+        TagSuggester,
+    )
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "still-preparing.txt"
+    source.write_text("still preparing", encoding="utf-8")
+
+    class PreparingRuntime:
+        session_factory = factory
+        readiness_snapshot = None
+        readiness = None
+        candidate_model = None
+        decision_model = None
+        embedding_profile = None
+        unavailable_reason = "Model readiness is still preparing."
+
+        def __init__(self) -> None:
+            self.wait_for_readiness_calls: list[float] = []
+            self.start_calls = 0
+
+        def start_readiness(self) -> None:
+            self.start_calls += 1
+
+        def wait_for_readiness(self, timeout_seconds: float) -> None:
+            self.wait_for_readiness_calls.append(timeout_seconds)
+
+    runtime = PreparingRuntime()
+
+    with pytest.raises(
+        ValueError,
+        match="still preparing|preparing/incomplete",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=FakeGateway(["must-not-infer"]),
+            cache=InMemoryTagRecommendationCache(),
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert runtime.start_calls == 1
+    assert runtime.wait_for_readiness_calls == [FIRST_USE_READINESS_WAIT_SECONDS]
+    assert 0 < FIRST_USE_READINESS_WAIT_SECONDS <= 5.0
+
+
+def test_production_tag_suggester_rejects_stale_snapshot_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "stale-generation.txt"
+    source.write_text("stale generation", encoding="utf-8")
+    old_report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(),
+        selected_models=RequiredModels(
+            decision="old-decision",
+            generation="old-candidate",
+        ),
+    )
+    stale_snapshot = ReadinessSnapshot(
+        report=old_report,
+        provider="lmstudio",
+        provider_generation=1,
+        selection_generation=2,
+    )
+
+    class ChangedRuntime:
+        session_factory = factory
+        readiness_snapshot = stale_snapshot
+        readiness = old_report
+        candidate_model = "old-candidate"
+        decision_model = "old-decision"
+        embedding_profile = None
+        active_provider = "lmstudio"
+        provider_generation = 9
+        lmstudio_selections_generation = 10
+
+        def __init__(self) -> None:
+            self.wait_for_readiness_calls: list[float] = []
+
+        def start_readiness(self) -> None:
+            raise AssertionError("stale snapshot must not be reused")
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            self.wait_for_readiness_calls.append(timeout_seconds)
+            return old_report
+
+    runtime = ChangedRuntime()
+
+    with pytest.raises(
+        ValueError,
+        match="incomplete|preparing|generation",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=FakeGateway(["must-not-infer"]),
+            cache=InMemoryTagRecommendationCache(),
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert runtime.wait_for_readiness_calls == []
+
+
+def test_production_tag_suggester_ready_snapshot_does_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "already-ready.txt"
+    source.write_text("already ready", encoding="utf-8")
+    generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-ready",
+        digest="sha256:candidate-ready",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    decision_profile = ModelProfile(
+        role="decision",
+        model="decision-ready",
+        digest="sha256:decision-ready",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(generation_profile, decision_profile),
+        selected_models=RequiredModels(
+            embedding=None,
+            decision="decision-ready",
+            generation="candidate-ready",
+        ),
+    )
+    snapshot = ReadinessSnapshot(
+        report=report,
+        provider="lmstudio",
+        provider_generation=3,
+        selection_generation=5,
+    )
+
+    class ReadyRuntime:
+        session_factory = factory
+        readiness_snapshot = snapshot
+        readiness = report
+        candidate_model = "candidate-ready"
+        decision_model = "decision-ready"
+        embedding_profile = None
+        active_provider = "lmstudio"
+        provider_generation = 3
+        lmstudio_selections_generation = 5
+
+        def __init__(self) -> None:
+            self.wait_for_readiness_calls: list[float] = []
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            self.wait_for_readiness_calls.append(timeout_seconds)
+            return report
+
+    runtime = ReadyRuntime()
+    gateway = FakeGateway(["inferred-ready"])
+
+    result = TagSuggester(
+        SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+        gateway=gateway,
+        cache=InMemoryTagRecommendationCache(),
+        modern_runtime=runtime,
+    ).recommend_tags_for_file(str(source))
+
+    assert result.decisions
+    assert runtime.wait_for_readiness_calls == []
+
+
+def test_production_tag_suggester_retries_runtime_readiness_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import (
+        FIRST_USE_READINESS_WAIT_SECONDS,
+        TagSuggester,
+    )
 
     data_dir = tmp_path / "app-data"
     monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
@@ -1492,9 +1813,7 @@ def test_production_tag_suggester_retries_runtime_readiness_once(
             self.candidate_model = generation_profile.model
             self.decision_model = decision_profile.model
             self.readiness = ReadinessReport(
-                ready=False,
-                blocked_roles=("indexing", "search"),
-                blocked_model_roles=("embedding",),
+                ready=True,
                 profiles=(decision_profile, generation_profile),
                 selected_models=RequiredModels(
                     embedding=None,
@@ -1515,7 +1834,7 @@ def test_production_tag_suggester_retries_runtime_readiness_once(
     ).recommend_tags_for_file(str(source))
 
     assert runtime.start_calls == 1
-    assert runtime.wait_timeouts == [300.0, 300.0]
+    assert runtime.wait_timeouts == [FIRST_USE_READINESS_WAIT_SECONDS]
     assert result.decisions
 
 
@@ -1569,7 +1888,8 @@ def test_production_tag_suggester_does_not_restart_active_readiness(
             modern_runtime=runtime,
         ).recommend_tags_for_file(str(source))
 
-    assert runtime.wait_timeouts == [300.0]
+    from file_tagger.tag_suggestion import FIRST_USE_READINESS_WAIT_SECONDS
+    assert runtime.wait_timeouts == [FIRST_USE_READINESS_WAIT_SECONDS]
     assert runtime.start_calls == 0
 
 
