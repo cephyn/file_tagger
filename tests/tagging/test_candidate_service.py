@@ -2594,3 +2594,280 @@ def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
     assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
+
+
+def test_lmstudio_generation_readiness_and_candidate_generation_share_one_batch() -> None:
+    events: list[tuple[str, str]] = []
+
+    class LMStudioGenerationGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.chat_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            events.append(("generation_enter", model))
+            yield SimpleNamespace(key=model)
+            events.append(("generation_exit", model))
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            events.append(("profile", f"{role}:{model}"))
+            return ModelProfile(
+                role="generation",
+                model=model,
+                digest="candidate-digest",
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del messages, schema, keep_alive
+            self.chat_calls += 1
+            events.append(("chat", model))
+            return json.dumps({"candidates": ["research"]})
+
+    class LMStudioDecisionGateway:
+        provider = "lmstudio"
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            events.append(("profile", f"{role}:{model}"))
+            return ModelProfile(
+                role="decision",
+                model=model,
+                digest="decision-digest",
+                context_length=32_768,
+                capabilities=("systemone",),
+            )
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del state
+            events.append(("decision", model))
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    candidate_gateway = LMStudioGenerationGateway()
+    decision_gateway = LMStudioDecisionGateway()
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-generation-batch",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest=None,
+            decision_model_digest="decision-digest",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=candidate_gateway,
+            decision_gateway=decision_gateway,
+        )
+    )
+
+    assert result.decisions
+    assert events[0] == ("generation_enter", "candidate-key")
+    assert candidate_gateway.chat_calls == 1
+    assert events.index(("generation_exit", "candidate-key")) < events.index(
+        ("decision", "decision-key")
+    )
+
+
+def test_lmstudio_generation_context_split_calls_remain_in_one_batch() -> None:
+    events: list[str] = []
+    document_state = "left paragraph\n\nright paragraph"
+
+    class SplittingLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.chat_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            events.append(f"enter:{model}")
+            yield SimpleNamespace(key=model)
+            events.append(f"exit:{model}")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"{role}-digest",
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, schema, keep_alive
+            self.chat_calls += 1
+            events.append(f"chat:{self.chat_calls}")
+            content = str(messages[1]["content"])
+            if content.endswith(document_state):
+                raise GenerationContextRejectedError(
+                    "generation context rejected"
+                )
+            if "left" in content:
+                return json.dumps({"candidates": ["left-tag"]})
+            if "right" in content:
+                return json.dumps({"candidates": ["right-tag"]})
+            return json.dumps({"candidates": []})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state
+            events.append("decision")
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    gateway = SplittingLMStudioGateway()
+
+    result = asyncio.run(
+        recommend_tags_async(
+            document_state,
+            file_hash="lmstudio-generation-context-split",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert result.decisions
+    assert gateway.chat_calls == 3
+    assert events.count("enter:candidate-key") == 1
+    assert events.count("exit:candidate-key") == 1
+    assert events.index("exit:candidate-key") < events.index("decision")
+
+
+def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
+    class LMStudioCacheGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self.chat_calls = 0
+            self.decision_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="candidate-key")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"{role}-digest",
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            self.chat_calls += 1
+            return json.dumps({"candidates": []})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state, questions
+            self.decision_calls += 1
+            return SimpleNamespace(answers={})
+
+    gateway = LMStudioCacheGateway()
+    cache = InMemoryTagRecommendationCache()
+    document_digest = hashlib.sha256(b"document state").hexdigest()
+    cached = CachedTagRecommendations(
+        file_hash="lmstudio-generation-cache-hit",
+        document_state_digest=document_digest,
+        extraction_version="tag-v1",
+        candidate_model_digest="candidate-digest",
+        decision_model_digest="decision-digest",
+        candidate_set_digest="candidate-set-digest",
+        max_candidates=24,
+        confirmation_threshold=0.7,
+        decisions=(
+            TagDecision(
+                tag="cached",
+                decision="accept",
+                confidence=0.9,
+            ),
+        ),
+    )
+    cache.store(cached)
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-generation-cache-hit",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="decision-digest",
+            cache=cache,
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert result.decisions == cached.decisions
+    assert gateway.batch_calls == 0
+    assert gateway.chat_calls == 0
+    assert gateway.decision_calls == 0

@@ -226,12 +226,19 @@ async def recommend_tags_async(
             candidate_model.strip() == GEMINI_GENERATION_MODEL
             or decision_model.strip() == GEMINI_DECISION_MODEL
         )
-        resolved_candidate_digest = await _model_digest(
-            selected_gateway,
-            role="generation",
-            model=candidate_model,
-            digest=candidate_model_digest,
+        lmstudio_generation_role_batch = (
+            candidate_model.strip() != GEMINI_GENERATION_MODEL
+            and getattr(selected_gateway, "provider", None) == "lmstudio"
+            and callable(getattr(selected_gateway, "role_batch", None))
         )
+        resolved_candidate_digest = candidate_model_digest
+        if not lmstudio_generation_role_batch:
+            resolved_candidate_digest = await _model_digest(
+                selected_gateway,
+                role="generation",
+                model=candidate_model,
+                digest=candidate_model_digest,
+            )
         resolved_decision_digest = await _model_digest(
             selected_decision_gateway,
             role="decision",
@@ -339,12 +346,13 @@ async def recommend_tags_async(
             else max_candidates
         )
         candidate_set_digest = _candidate_set_digest(bounded_existing)
-        resolved_candidate_digest = await _model_digest(
-            selected_gateway,
-            role="generation",
-            model=candidate_model,
-            digest=candidate_model_digest,
-        )
+        if not lmstudio_generation_role_batch:
+            resolved_candidate_digest = await _model_digest(
+                selected_gateway,
+                role="generation",
+                model=candidate_model,
+                digest=candidate_model_digest,
+            )
         resolved_decision_digest = await _model_digest(
             selected_decision_gateway,
             role="decision",
@@ -380,13 +388,35 @@ async def recommend_tags_async(
         )
         generated: tuple[str, ...] = ()
         if available_for_generation > 0:
-            generated = await _generate_candidates(
-                selected_gateway,
-                document_state=document_state,
-                model=candidate_model,
-                limit=available_for_generation,
-                existing=bounded_existing,
+            lmstudio_generation_batch = (
+                candidate_model.strip() != GEMINI_GENERATION_MODEL
+                and getattr(selected_gateway, "provider", None) == "lmstudio"
+                and callable(getattr(selected_gateway, "role_batch", None))
             )
+            if lmstudio_generation_batch:
+                role_batch = getattr(selected_gateway, "role_batch")
+                async with role_batch(candidate_model):
+                    resolved_candidate_digest = await _model_digest(
+                        selected_gateway,
+                        role="generation",
+                        model=candidate_model,
+                        digest=candidate_model_digest,
+                    )
+                    generated = await _generate_candidates(
+                        selected_gateway,
+                        document_state=document_state,
+                        model=candidate_model,
+                        limit=available_for_generation,
+                        existing=bounded_existing,
+                    )
+            else:
+                generated = await _generate_candidates(
+                    selected_gateway,
+                    document_state=document_state,
+                    model=candidate_model,
+                    limit=available_for_generation,
+                    existing=bounded_existing,
+                )
 
         candidates, generated_keys = _merge_candidates(
             bounded_existing,
