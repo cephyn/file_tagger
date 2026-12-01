@@ -1259,19 +1259,35 @@ class AIProviderSettingsDialog(QDialog):
                         if not isinstance(saved, str) or not saved.strip():
                             continue
                         saved = saved.strip()
-                        if not any(
-                            choice.model == saved for choice in choices[role]
-                        ):
-                            choices[role].insert(
-                                0,
-                                LocalModelChoice(
-                                    role=role,
-                                    model=saved,
-                                    display_name=saved,
-                                    loaded=False,
-                                ),
-                            )
                         saved_models_by_role[role] = saved
+
+        report_selected_by_role = (
+            report.selected_models.as_mapping()
+            if report.selected_models is not None
+            else {}
+        )
+        resolved_by_role: dict[str, str] = {}
+        draft_models = self._lmstudio_draft_models or {}
+        for role in ("generation", "decision", "embedding"):
+            resolved = draft_models.get(role)
+            if not isinstance(resolved, str) or not resolved.strip():
+                resolved = saved_models_by_role.get(role)
+            if not isinstance(resolved, str) or not resolved.strip():
+                resolved = report_selected_by_role.get(role)
+            if not isinstance(resolved, str) or not resolved.strip():
+                continue
+            resolved = resolved.strip()
+            resolved_by_role[role] = resolved
+            if not any(choice.model == resolved for choice in choices[role]):
+                choices[role].insert(
+                    0,
+                    LocalModelChoice(
+                        role=role,
+                        model=resolved,
+                        display_name=resolved,
+                        loaded=False,
+                    ),
+                )
 
         for role, selector in self.model_selectors.items():
             selector.blockSignals(True)
@@ -1288,11 +1304,7 @@ class AIProviderSettingsDialog(QDialog):
                         label = f"{choice.model} (load required)"
                     selector.addItem(label)
                 selector.setEnabled(True)
-                current = (
-                    report.selected_models.as_mapping().get(role)
-                    if report.selected_models is not None
-                    else None
-                )
+                current = resolved_by_role.get(role)
                 if isinstance(current, str):
                     idx = selector.findText(current)
                     if idx >= 0:
@@ -1318,11 +1330,6 @@ class AIProviderSettingsDialog(QDialog):
         self.lmstudio_catalog_status.setText(
             f"{count} compatible model choice{'s' if count != 1 else ''}"
         )
-        selected_mapping = (
-            report.selected_models.as_mapping()
-            if report.selected_models is not None
-            else {}
-        )
         detail_lines: list[str] = []
         role_labels = (
             ("generation", "Inference"),
@@ -1334,7 +1341,7 @@ class AIProviderSettingsDialog(QDialog):
             if not role_choices:
                 selected = None
             else:
-                selected = selected_mapping.get(role)
+                selected = resolved_by_role.get(role)
                 if not isinstance(selected, str):
                     selected = role_choices[0].model
             detail_lines.append(

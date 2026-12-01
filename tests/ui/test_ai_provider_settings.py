@@ -127,6 +127,40 @@ def test_provider_selector_and_role_labels(qtbot) -> None:
     assert dialog.model_selectors["embedding"].itemText(0) == "embedding-key"
 
 
+def test_lmstudio_refresh_preserves_draft_missing_selection(
+    qtbot,
+) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "saved-generation",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+    dialog = AIProviderSettingsDialog(lmstudio_report(), config=config)
+    qtbot.addWidget(dialog)
+
+    generation = dialog.model_selectors["generation"]
+    generation.addItem("draft-generation")
+    generation.setCurrentText("draft-generation")
+    dialog._lmstudio_draft_models = dialog.selected_models()
+    refreshed_report = lmstudio_report().model_copy(
+        update={
+            "available_models": (
+                LocalModelChoice(
+                    role="generation",
+                    model="live-generation",
+                    display_name="Live Generation",
+                    loaded=True,
+                ),
+            ),
+        }
+    )
+    dialog._apply_lmstudio_report(refreshed_report)
+
+    assert generation.currentText() == "draft-generation (load required)"
+    assert generation.findText("draft-generation (load required)") >= 0
+
+
 def test_saved_models_missing_from_catalog_remain_selected_for_all_roles(qtbot) -> None:
     config = Config()
     config.lmstudio_models = {
