@@ -43,6 +43,7 @@ from .domain.contracts import ModelProfile
 from .ollama.model_recommender import ModelRecommendation
 from .ollama.readiness import ReadinessReport, RequiredModels
 from .lmstudio.readiness import LMStudioReadinessService
+from .lmstudio.benchmarks import ReadinessReuseCache
 from .persistence.models import File, FileTag, Tag
 from .persistence.vector_cleanup import delete_file_embeddings
 from .rag.planner import SearchPlan
@@ -118,9 +119,17 @@ class _FreshLMStudioEmbeddingGateway:
         self,
         base_url: str = DEFAULT_LM_STUDIO_BASE_URL,
         api_token: str | None = None,
+        reuse_cache: ReadinessReuseCache | None = None,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+        profile: ModelProfile | None = None,
     ) -> None:
         self._base_url = base_url
         self._api_token = api_token
+        self._reuse_cache = reuse_cache
+        self._provider_generation = provider_generation
+        self._selections_generation = selections_generation
+        self._profile = profile
         self._gateways: dict[asyncio.AbstractEventLoop, LMStudioGateway] = {}
         self._gateway_lock = threading.Lock()
         self._active_role_batches: dict[
@@ -142,6 +151,24 @@ class _FreshLMStudioEmbeddingGateway:
 
     async def embed(self, *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
+        text = args[1] if len(args) > 1 else kwargs.get("text")
+        if (
+            isinstance(text, str)
+            and text == "File Tagger LM Studio embedding readiness probe."
+            and self._reuse_cache is not None
+            and self._profile is not None
+        ):
+            reused = self._reuse_cache.lookup(
+                "embedding",
+                model=self._profile.model,
+                digest=self._profile.digest,
+                provider_generation=self._provider_generation,
+                selections_generation=self._selections_generation,
+            )
+            if reused is not None:
+                dimensions = reused.dimensions or self._profile.dimensions
+                if dimensions is not None:
+                    return (tuple([0.1] * dimensions),)
         with self._gateway_lock:
             active_role_batch = self._active_role_batches.get(loop, 0) > 0
         if active_role_batch:
@@ -310,6 +337,8 @@ class ModernRuntime:
         ] = {}
         self._unavailable_reason = unavailable_reason
         self._readiness_generation = 0
+        self._lmstudio_selections_generation = 0
+        self._lmstudio_readiness_reuse_cache = ReadinessReuseCache()
         self._model_overrides = self._load_model_overrides()
 
     @property
@@ -627,6 +656,8 @@ class ModernRuntime:
         old_gateways: list[Any] = []
         with self._lock:
             self._provider_generation += 1
+            self._lmstudio_selections_generation = 0
+            self._lmstudio_readiness_reuse_cache.invalidate()
             old_gateways.extend(
                 gateway
                 for gateway in (
@@ -754,6 +785,8 @@ class ModernRuntime:
                 if gateway is not None
             )
             self._provider_generation += 1
+            self._lmstudio_selections_generation += 1
+            self._lmstudio_readiness_reuse_cache.invalidate()
             self._model_overrides = updated
             self.required_models = selected
             # Model changes invalidate catalog-backed profiles and every
@@ -907,6 +940,10 @@ class ModernRuntime:
                     embedding_gateway = _FreshLMStudioEmbeddingGateway(
                         lmstudio_base_url,
                         lmstudio_api_token,
+                        reuse_cache=self._lmstudio_readiness_reuse_cache,
+                        provider_generation=provider_generation,
+                        selections_generation=self._lmstudio_selections_generation,
+                        profile=embedding_profile,
                     )
                 indexing_service = IndexingService(
                     IndexingRepository(self.session_factory),
@@ -1179,12 +1216,23 @@ class ModernRuntime:
             if isinstance(selections, RequiredModels)
             else dict(selections)
         )
+        with self._lock:
+            provider_generation = self._provider_generation
+            selections_generation = self._lmstudio_selections_generation
         if self.session_factory is None:
-            return await LMStudioReadinessService(gateway).check(normalized)
+            return await LMStudioReadinessService(
+                gateway,
+                reuse_cache=self._lmstudio_readiness_reuse_cache,
+                provider_generation=provider_generation,
+                selections_generation=selections_generation,
+            ).check(normalized)
         with self.session_factory.begin() as session:
             return await LMStudioReadinessService(
                 gateway,
                 session=session,
+                reuse_cache=self._lmstudio_readiness_reuse_cache,
+                provider_generation=provider_generation,
+                selections_generation=selections_generation,
             ).check(normalized)
 
     def index_file(self, file_path: str | Path) -> IndexingResult:

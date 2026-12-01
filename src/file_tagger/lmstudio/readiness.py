@@ -28,6 +28,7 @@ from ..domain.readiness import (
 from ..adapters.lmstudio.urls import DEFAULT_LM_STUDIO_BASE_URL
 from ..persistence.models import ModelProfileRecord
 from .benchmarks import BenchmarkResult, run_model_benchmark
+from .benchmarks import ReadinessReuseCache
 
 
 class LMStudioReadinessService:
@@ -36,9 +37,15 @@ class LMStudioReadinessService:
         gateway: Any,
         *,
         session: Session | None = None,
+        reuse_cache: ReadinessReuseCache | None = None,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
     ) -> None:
         self.gateway = gateway
         self.session = session
+        self.reuse_cache = reuse_cache
+        self.provider_generation = provider_generation
+        self.selections_generation = selections_generation
 
     @staticmethod
     def _base_url(gateway: Any) -> str:
@@ -265,6 +272,43 @@ class LMStudioReadinessService:
                             raise LMStudioUnavailableError(
                                 "LM Studio embedding operation is unavailable."
                             )
+                        reused_embedding = (
+                            self.reuse_cache.lookup_by_model(
+                                "embedding",
+                                model=candidate.key,
+                                provider_generation=self.provider_generation,
+                                selections_generation=self.selections_generation,
+                            )
+                            if self.reuse_cache is not None
+                            else None
+                        )
+                        if reused_embedding is not None:
+                            probed_dimensions = reused_embedding.dimensions
+                            if probed_dimensions in SUPPORTED_EMBEDDING_DIMENSIONS:
+                                reused_profile_digest = self._profile_digest(
+                                    candidate,
+                                    "embedding",
+                                    probed_dimensions,
+                                )
+                                if reused_embedding.digest == reused_profile_digest:
+                                    successful_profile = candidate_profile.model_copy(
+                                        update={
+                                            "dimensions": probed_dimensions,
+                                            "digest": reused_profile_digest,
+                                        }
+                                    )
+                                    selected_values[role] = candidate.key
+                                    blocked_model_roles.discard(role)
+                                    missing_roles.discard(role)
+                                    benchmarks.append(
+                                        reused_embedding.model_copy(
+                                            update={
+                                                "detail": "reused successful readiness probe",
+                                                "digest": reused_profile_digest,
+                                            }
+                                        )
+                                    )
+                                    break
                         probed = await embed_method(
                             candidate.key,
                             "File Tagger LM Studio embedding readiness probe.",
@@ -360,6 +404,20 @@ class LMStudioReadinessService:
                             ),
                         }
                     )
+                    if self.reuse_cache is not None:
+                        probe = BenchmarkResult(
+                            role="embedding",
+                            model=candidate.key,
+                            elapsed_ms=0,
+                            success=True,
+                            digest=successful_profile.digest,
+                            dimensions=probed_dimensions,
+                        )
+                        self.reuse_cache.publish(
+                            probe,
+                            provider_generation=self.provider_generation,
+                            selections_generation=self.selections_generation,
+                        )
                     selected_values[role] = candidate.key
                     blocked_model_roles.discard(role)
                     missing_roles.discard(role)
@@ -511,11 +569,45 @@ class LMStudioReadinessService:
             profiles.append(profile)
 
             if role in ("generation", "decision"):
-                benchmark = await run_model_benchmark(
-                    self.gateway,
-                    profile,
-                    slow_threshold_ms=slow_threshold_ms,
+                reusable = (
+                    self.reuse_cache.lookup(
+                        role,
+                        model=profile.model,
+                        digest=profile.digest,
+                        provider_generation=self.provider_generation,
+                        selections_generation=self.selections_generation,
+                    )
+                    if self.reuse_cache is not None
+                    else None
                 )
+                if reusable is not None:
+                    benchmark = reusable
+                else:
+                    benchmark = await run_model_benchmark(
+                        self.gateway,
+                        profile,
+                        slow_threshold_ms=slow_threshold_ms,
+                        reuse_cache=self.reuse_cache,
+                        provider_generation=self.provider_generation,
+                        selections_generation=self.selections_generation,
+                    )
+                    if self.reuse_cache is not None:
+                        if benchmark.success:
+                            benchmark = self.reuse_cache.publish(
+                                benchmark,
+                                digest=profile.digest,
+                                provider_generation=self.provider_generation,
+                                selections_generation=self.selections_generation,
+                                dimensions=profile.dimensions,
+                            )
+                        else:
+                            self.reuse_cache.discard(
+                                role,
+                                model=profile.model,
+                                digest=profile.digest,
+                                provider_generation=self.provider_generation,
+                                selections_generation=self.selections_generation,
+                            )
                 benchmarks.append(benchmark)
                 if not benchmark.success:
                     blocked_model_roles.add(role)

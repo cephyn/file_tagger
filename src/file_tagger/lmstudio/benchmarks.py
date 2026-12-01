@@ -1,5 +1,8 @@
 from time import perf_counter
 from typing import Any
+from collections import OrderedDict
+from collections.abc import Callable
+from time import monotonic
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +19,219 @@ class BenchmarkResult(BaseModel):
     success: bool
     slow: bool = False
     detail: str | None = None
+    provider_generation: int = 0
+    selections_generation: int = 0
+    digest: str | None = None
+    dimensions: int | None = None
+    recorded_at: float | None = None
+
+
+class ReadinessReuseCache:
+    """Bounded in-memory reuse for successful LM Studio readiness probes."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = 300.0,
+        max_entries: int = 6,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.max_entries = max(1, int(max_entries))
+        self._clock = clock or monotonic
+        self._records: OrderedDict[
+            tuple[str, str, str, int, int],
+            BenchmarkResult,
+        ] = OrderedDict()
+
+    def __len__(self) -> int:
+        self._purge_expired()
+        return len(self._records)
+
+    def _purge_expired(self) -> None:
+        now = self._clock()
+        expired = [
+            key
+            for key, record in self._records.items()
+            if record.recorded_at is None
+            or now - record.recorded_at >= self.ttl_seconds
+        ]
+        for key in expired:
+            del self._records[key]
+
+    @staticmethod
+    def _key(
+        role: str,
+        model: str,
+        digest: str,
+        provider_generation: int,
+        selections_generation: int,
+    ) -> tuple[str, str, str, int, int]:
+        return (
+            role,
+            model,
+            digest,
+            provider_generation,
+            selections_generation,
+        )
+
+    def lookup(
+        self,
+        role: str,
+        *,
+        model: str,
+        digest: str,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+    ) -> BenchmarkResult | None:
+        self._purge_expired()
+        record = self._records.get(
+            self._key(
+                role,
+                model,
+                digest,
+                provider_generation,
+                selections_generation,
+            )
+        )
+        if record is None or not record.success:
+            return None
+        self._records.move_to_end(
+            self._key(
+                role,
+                model,
+                digest,
+                provider_generation,
+                selections_generation,
+            )
+        )
+        return record
+
+    def lookup_by_model(
+        self,
+        role: str,
+        *,
+        model: str,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+    ) -> BenchmarkResult | None:
+        self._purge_expired()
+        for key in reversed(tuple(self._records)):
+            record = self._records[key]
+            if (
+                key[0] == role
+                and key[1] == model
+                and key[3] == provider_generation
+                and key[4] == selections_generation
+                and record.success
+            ):
+                self._records.move_to_end(key)
+                return record
+        return None
+
+    def discard(
+        self,
+        role: str,
+        *,
+        model: str,
+        digest: str,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+    ) -> None:
+        key = self._key(
+            role,
+            model,
+            digest,
+            provider_generation,
+            selections_generation,
+        )
+        self._records.pop(key, None)
+
+    def publish(
+        self,
+        role: str | BenchmarkResult,
+        *,
+        model: str | None = None,
+        digest: str | None = None,
+        success: bool = True,
+        elapsed_ms: float = 0.0,
+        slow: bool = False,
+        detail: str | None = None,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+        dimensions: int | None = None,
+    ) -> BenchmarkResult:
+        if isinstance(role, BenchmarkResult):
+            updates: dict[str, Any] = {
+                "provider_generation": provider_generation,
+                "selections_generation": selections_generation,
+                "recorded_at": self._clock(),
+            }
+            if digest is not None:
+                updates["digest"] = digest
+            if dimensions is not None:
+                updates["dimensions"] = dimensions
+            record = role.model_copy(update=updates)
+        else:
+            record = BenchmarkResult(
+                role=role,
+                model=model or "",
+                elapsed_ms=elapsed_ms,
+                success=success,
+                slow=slow,
+                detail=detail,
+                provider_generation=provider_generation,
+                selections_generation=selections_generation,
+                digest=digest,
+                dimensions=dimensions,
+                recorded_at=self._clock(),
+            )
+        if not record.success:
+            key = self._key(
+                record.role,
+                record.model,
+                record.digest or "",
+                record.provider_generation,
+                record.selections_generation,
+            )
+            self._records.pop(key, None)
+            return record
+        key = self._key(
+            record.role,
+            record.model,
+            record.digest or "",
+            record.provider_generation,
+            record.selections_generation,
+        )
+        self._records[key] = record
+        self._records.move_to_end(key)
+        while len(self._records) > self.max_entries:
+            self._records.popitem(last=False)
+        return record
+
+    def invalidate(
+        self,
+        *,
+        provider_generation: int | None = None,
+        selections_generation: int | None = None,
+    ) -> None:
+        if provider_generation is None and selections_generation is None:
+            self._records.clear()
+            return
+        keys = [
+            key
+            for key in self._records
+            if (
+                provider_generation is not None
+                and key[3] != provider_generation
+            )
+            or (
+                selections_generation is not None
+                and key[4] != selections_generation
+            )
+        ]
+        for key in keys:
+            del self._records[key]
 
 
 async def run_model_benchmark(
@@ -23,7 +239,20 @@ async def run_model_benchmark(
     profile: ModelProfile,
     *,
     slow_threshold_ms: float = 10_000,
+    reuse_cache: ReadinessReuseCache | None = None,
+    provider_generation: int = 0,
+    selections_generation: int = 0,
 ) -> BenchmarkResult:
+    if reuse_cache is not None:
+        reusable = reuse_cache.lookup(
+            profile.role,
+            model=profile.model,
+            digest=profile.digest,
+            provider_generation=provider_generation,
+            selections_generation=selections_generation,
+        )
+        if reusable is not None:
+            return reusable
     started = perf_counter()
     try:
         if profile.role == "embedding":

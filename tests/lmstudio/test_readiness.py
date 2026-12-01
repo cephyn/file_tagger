@@ -6,6 +6,7 @@ import pytest
 from file_tagger.adapters.lmstudio.models import LMStudioModel
 from file_tagger.domain.contracts import ModelProfile
 from file_tagger.domain.errors import LMStudioUnavailableError
+from file_tagger.lmstudio.benchmarks import ReadinessReuseCache
 from file_tagger.lmstudio.readiness import LMStudioReadinessService
 
 
@@ -94,6 +95,8 @@ class FakeGateway:
         self.embedding_dimensions_by_model = embedding_dimensions_by_model or {}
         self.embed_calls: list[tuple[str, int | None]] = []
         self.load_calls: list[str] = []
+        self.chat_calls: list[str] = []
+        self.system_one_calls: list[str] = []
 
     async def list_models(self):
         if self.unavailable:
@@ -145,11 +148,13 @@ class FakeGateway:
         return (tuple([0.1] * self.embedding_dimensions),)
 
     async def chat(self, model: str, **kwargs):
-        del model, kwargs
+        del kwargs
+        self.chat_calls.append(model)
         return '{"ready":true}'
 
     async def system_one(self, model: str, **kwargs):
-        del model, kwargs
+        del kwargs
+        self.system_one_calls.append(model)
         return {"answers": {}}
 
 
@@ -450,3 +455,189 @@ def test_embedding_profile_digest_changes_with_identity_and_dimensions() -> None
     assert first_profile is not None
     assert changed_profile is not None
     assert first_profile.digest != changed_profile.digest
+
+
+def test_successful_embedding_probe_is_reused_within_generation() -> None:
+    gateway = FakeGateway()
+    cache = ReadinessReuseCache(ttl_seconds=60)
+    profile = asyncio.run(
+        LMStudioReadinessService(
+            gateway,
+            reuse_cache=cache,
+            provider_generation=7,
+            selections_generation=3,
+        ).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    ).selected_profile("embedding")
+
+    assert profile is not None
+    assert gateway.embed_calls == [("embedding-a", 768)]
+
+    gateway.embed_calls.clear()
+    reused = asyncio.run(
+        LMStudioReadinessService(
+            gateway,
+            reuse_cache=cache,
+            provider_generation=7,
+            selections_generation=3,
+        ).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert reused.ready is True
+    assert gateway.embed_calls == []
+
+
+def test_generation_and_decision_benchmarks_are_reused_within_generation() -> None:
+    gateway = FakeGateway()
+    cache = ReadinessReuseCache(ttl_seconds=60)
+
+    first = asyncio.run(
+        LMStudioReadinessService(
+            gateway,
+            reuse_cache=cache,
+            provider_generation=11,
+            selections_generation=5,
+        ).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+    gateway.chat_calls.clear()
+    gateway.system_one_calls.clear()
+
+    second = asyncio.run(
+        LMStudioReadinessService(
+            gateway,
+            reuse_cache=cache,
+            provider_generation=11,
+            selections_generation=5,
+        ).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert first.ready is True
+    assert second.ready is True
+    assert gateway.chat_calls == []
+    assert gateway.system_one_calls == []
+
+
+def test_failed_probe_is_not_reused_but_successful_generation_is() -> None:
+    cache = ReadinessReuseCache(ttl_seconds=60)
+    cache.publish(
+        role="generation",
+        model="llm-a",
+        digest="sha256:generation",
+        success=True,
+        elapsed_ms=12,
+        provider_generation=7,
+        selections_generation=3,
+    )
+    cache.publish(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision",
+        success=False,
+        provider_generation=7,
+        selections_generation=3,
+    )
+
+    generation = cache.lookup(
+        "generation",
+        model="llm-a",
+        digest="sha256:generation",
+        provider_generation=7,
+        selections_generation=3,
+    )
+    failed = cache.lookup(
+        "decision",
+        model="decision-a",
+        digest="sha256:decision",
+        provider_generation=7,
+        selections_generation=3,
+    )
+
+    assert generation is not None
+    assert generation.success is True
+    assert failed is None
+
+
+def test_readiness_reuse_is_bounded_and_invalidated_by_generation_changes() -> None:
+    now = [100.0]
+    cache = ReadinessReuseCache(
+        ttl_seconds=10,
+        max_entries=2,
+        clock=lambda: now[0],
+    )
+    cache.publish(
+        role="embedding",
+        model="embedding-a",
+        digest="sha256:a",
+        success=True,
+        provider_generation=1,
+        selections_generation=1,
+    )
+    cache.publish(
+        role="generation",
+        model="llm-a",
+        digest="sha256:g",
+        success=True,
+        provider_generation=1,
+        selections_generation=1,
+    )
+    cache.publish(
+        role="decision",
+        model="decision-a",
+        digest="sha256:d",
+        success=True,
+        provider_generation=1,
+        selections_generation=1,
+    )
+
+    assert len(cache) == 2
+    assert cache.lookup(
+        "embedding",
+        model="embedding-a",
+        digest="sha256:a",
+        provider_generation=1,
+        selections_generation=1,
+    ) is None
+
+    cache.invalidate(selections_generation=2)
+    assert len(cache) == 0
+
+    now[0] = 111.0
+    cache.publish(
+        role="generation",
+        model="llm-a",
+        digest="sha256:g",
+        success=True,
+        provider_generation=2,
+        selections_generation=2,
+    )
+    now[0] = 122.0
+    assert cache.lookup(
+        "generation",
+        model="llm-a",
+        digest="sha256:g",
+        provider_generation=2,
+        selections_generation=2,
+    ) is None

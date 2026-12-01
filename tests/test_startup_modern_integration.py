@@ -33,6 +33,7 @@ from file_tagger.persistence.models import File, FileTag, Tag
 from file_tagger.ollama.readiness import ReadinessReport, RequiredModels
 from file_tagger.domain.readiness import LocalModelChoice
 from file_tagger.domain.contracts import OllamaReadiness
+from file_tagger.lmstudio.benchmarks import ReadinessReuseCache
 
 
 def _create_legacy_database(path: Path) -> None:
@@ -231,6 +232,43 @@ def test_apply_provider_replaces_gemini_key_and_restarts_readiness(
     assert returned is completion
     assert runtime.active_provider == "gemini"
     assert config.api_key == "new-key"
+
+
+def test_lmstudio_readiness_reuse_is_invalidated_by_provider_and_selection_changes(
+    tmp_path,
+) -> None:
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    runtime._lmstudio_readiness_reuse_cache.publish(
+        role="generation",
+        model="llm-a",
+        digest="sha256:g",
+        success=True,
+    )
+    assert len(runtime._lmstudio_readiness_reuse_cache) == 1
+
+    runtime.apply_provider("gemini")
+    assert len(runtime._lmstudio_readiness_reuse_cache) == 0
+
+    runtime.apply_provider("lmstudio")
+    runtime._lmstudio_readiness_reuse_cache.publish(
+        role="decision",
+        model="decision-a",
+        digest="sha256:d",
+        success=True,
+    )
+    runtime.apply_model_selections(
+        {
+            "generation": "llm-b",
+            "decision": "decision-b",
+            "embedding": "embedding-b",
+        }
+    )
+    assert len(runtime._lmstudio_readiness_reuse_cache) == 0
 
 
 def test_apply_lmstudio_provider_persists_base_and_token(
