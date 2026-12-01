@@ -1093,7 +1093,12 @@ class ModernRuntime:
         except Exception as exc:
             report = None
             with self._lock:
-                if generation == self._readiness_generation:
+                if (
+                    generation == self._readiness_generation
+                    and provider_generation == self._provider_generation
+                    and selection_generation
+                    == self._lmstudio_selections_generation
+                ):
                     self._unavailable_reason = (
                         f"{exc.__class__.__name__}: modern readiness is unavailable."
                     )

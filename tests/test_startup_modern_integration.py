@@ -292,6 +292,51 @@ def test_modern_runtime_snapshot_property_returns_none_for_mismatched_generation
     assert runtime.readiness_snapshot is None
 
 
+@pytest.mark.parametrize("changed_generation", ["provider", "selections"])
+def test_stale_readiness_exception_does_not_publish_for_newer_configuration(
+    tmp_path, monkeypatch, changed_generation
+) -> None:
+    del monkeypatch
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    report = ReadinessReport(ready=True, provider="lmstudio")
+    completion = Future()
+
+    with runtime._lock:
+        runtime._readiness_generation = 1
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+        runtime.readiness = report
+        old_provider_generation = runtime._provider_generation
+        old_selection_generation = runtime._lmstudio_selections_generation
+        if changed_generation == "provider":
+            runtime._provider_generation += 1
+        else:
+            runtime._lmstudio_selections_generation += 1
+
+    async def stale_failure(_gateway, _selections):
+        raise RuntimeError("stale worker failed")
+
+    runtime._check_readiness = stale_failure
+    runtime._initialize_readiness(
+        1,
+        old_provider_generation,
+        completion,
+        None,
+        old_selection_generation,
+    )
+
+    assert runtime._unavailable_reason is None
+    assert runtime.readiness is report
+    assert runtime.readiness_snapshot is None
+
+
+
+
 def test_modern_runtime_seeds_active_gemini_provider_and_key(
     tmp_path, monkeypatch
 ) -> None:
