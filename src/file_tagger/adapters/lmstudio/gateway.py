@@ -7,6 +7,7 @@ import json
 import math
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from typing import Any, ClassVar, Literal
 
@@ -53,6 +54,9 @@ def _profile_digest(
 class LMStudioGateway:
     provider = "lmstudio"
     _model_lease_lock: ClassVar[threading.Lock] = threading.Lock()
+    _model_lease_owner: ClassVar[ContextVar[asyncio.Task[Any] | None]] = (
+        ContextVar("lmstudio_model_lease_owner", default=None)
+    )
 
     def __init__(
         self,
@@ -281,7 +285,15 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
+        lease_owner = asyncio.current_task()
+        if self._model_lease_owner.get() is lease_owner:
+            raise RuntimeError(
+                "The caller already owns an LM Studio model lease in this task; "
+                "nested leases are not supported."
+            )
+
         await self._acquire_model_lease_lock()
+        owner_token = self._model_lease_owner.set(lease_owner)
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
         try:
@@ -326,11 +338,19 @@ class LMStudioGateway:
             try:
                 if owned_instance_id is not None:
                     await self.unload_model(owned_instance_id)
-            except BaseException:
+            except BaseException as unload_error:
                 if primary_error is None:
                     raise
+                primary_error.add_note(
+                    "LM Studio unload cleanup failed for model "
+                    f"{requested_model!r}, instance {owned_instance_id!r}: "
+                    f"{type(unload_error).__name__}: {unload_error}"
+                )
             finally:
-                self._model_lease_lock.release()
+                try:
+                    self._model_lease_lock.release()
+                finally:
+                    self._model_lease_owner.reset(owner_token)
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:
         if not isinstance(instance_id, str) or not instance_id.strip():

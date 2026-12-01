@@ -374,6 +374,47 @@ def test_model_lease_serializes_across_gateway_instances(
     assert max_active_leases == 1
 
 
+def test_model_lease_rejects_same_task_nesting_and_unwinds_outer_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+    seen: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        seen.append(f"load:{model_key}")
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        seen.append(f"unload:{instance_id}")
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            async with gateway.model_lease("llm-key"):
+                pytest.fail("same-task nested lease should be rejected")
+
+    with pytest.raises(
+        RuntimeError,
+        match="already owns an LM Studio model lease in this task",
+    ):
+        asyncio.run(asyncio.wait_for(use_lease(), timeout=0.2))
+
+    assert seen == ["load:llm-key", "unload:owned-instance"]
+
+
 def test_model_lease_propagates_unload_failure_without_primary_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -441,6 +482,10 @@ def test_model_lease_preserves_primary_error_when_unload_also_fails(
         asyncio.run(use_lease())
 
     assert captured.value is operation_error
+    notes = "\n".join(getattr(captured.value, "__notes__", ()))
+    assert "unload failed" in notes
+    assert "owned-instance" in notes
+    assert "llm-key" in notes
 
 
 @pytest.mark.parametrize(
