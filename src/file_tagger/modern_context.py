@@ -70,6 +70,14 @@ class _IndexRequest:
     indexing_service_generation: int
 
 
+@dataclass(frozen=True, slots=True)
+class ReadinessSnapshot:
+    report: ReadinessReport | None
+    provider: str
+    provider_generation: int
+    selection_generation: int
+
+
 class ModernIndexingUnavailable(RuntimeError):
     """Raised when a modern indexing profile has not become available."""
 
@@ -296,6 +304,7 @@ class ModernRuntime:
             except Exception:
                 pass
         self._model_readiness: ReadinessReport | None = None
+        self._readiness_snapshot: ReadinessSnapshot | None = None
         self.required_models: RequiredModels | None = None
         self._indexing_service: IndexingService | None = None
         self._indexing_repository = (
@@ -424,6 +433,32 @@ class ModernRuntime:
             return self._active_provider
 
     @property
+    def provider_generation(self) -> int:
+        with self._lock:
+            return self._provider_generation
+
+    @property
+    def lmstudio_selections_generation(self) -> int:
+        with self._lock:
+            return self._lmstudio_selections_generation
+
+    @property
+    def readiness_snapshot(self) -> ReadinessSnapshot | None:
+        with self._lock:
+            snapshot = self._readiness_snapshot
+            if snapshot is None:
+                return None
+            if (
+                snapshot.provider != self._active_provider
+                or snapshot.provider_generation != self._provider_generation
+                or snapshot.selection_generation
+                != self._lmstudio_selections_generation
+            ):
+                self._readiness_snapshot = None
+                return None
+            return snapshot
+
+    @property
     def candidate_gateway(self) -> Any | None:
         with self._lock:
             return self._candidate_gateway
@@ -515,9 +550,17 @@ class ModernRuntime:
             self._readiness_generation += 1
             generation = self._readiness_generation
             provider_generation = self._provider_generation
+            selection_generation = self._lmstudio_selections_generation
+            self._readiness_snapshot = None
         thread = threading.Thread(
             target=self._initialize_readiness,
-            args=(generation, provider_generation, completion, on_complete),
+            args=(
+                generation,
+                provider_generation,
+                completion,
+                on_complete,
+                selection_generation,
+            ),
             name="file-tagger-provider-readiness",
             daemon=True,
         )
@@ -658,6 +701,7 @@ class ModernRuntime:
             self._provider_generation += 1
             self._lmstudio_selections_generation = 0
             self._lmstudio_readiness_reuse_cache.invalidate()
+            self._readiness_snapshot = None
             old_gateways.extend(
                 gateway
                 for gateway in (
@@ -787,6 +831,7 @@ class ModernRuntime:
             self._provider_generation += 1
             self._lmstudio_selections_generation += 1
             self._lmstudio_readiness_reuse_cache.invalidate()
+            self._readiness_snapshot = None
             self._model_overrides = updated
             self.required_models = selected
             # Model changes invalidate catalog-backed profiles and every
@@ -838,6 +883,7 @@ class ModernRuntime:
         provider_generation: int,
         completion: Future[ReadinessReport | None],
         on_complete: ReadinessCallback | None,
+        selection_generation: int | None = None,
     ) -> None:
         report: ReadinessReport | None = None
         gateway: Any | None = None
@@ -847,6 +893,8 @@ class ModernRuntime:
             gemini_api_key = self._gemini_api_key
             lmstudio_base_url = self._lmstudio_base_url
             lmstudio_api_token = self._lmstudio_api_token
+            if selection_generation is None:
+                selection_generation = self._lmstudio_selections_generation
         try:
             if provider == "gemini":
                 required = RequiredModels(
@@ -995,6 +1043,8 @@ class ModernRuntime:
                 if (
                     generation == self._readiness_generation
                     and provider_generation == self._provider_generation
+                    and selection_generation
+                    == self._lmstudio_selections_generation
                     and provider == self._active_provider
                 ):
                     if (
@@ -1009,6 +1059,12 @@ class ModernRuntime:
                             pass
                     self.required_models = required
                     self.readiness = report
+                    self._readiness_snapshot = ReadinessSnapshot(
+                        report=report,
+                        provider=provider,
+                        provider_generation=provider_generation,
+                        selection_generation=selection_generation,
+                    )
                     self._indexing_service = indexing_service
                     self._indexing_service_generation = generation
                     self._embedding_gateway = embedding_gateway

@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 import logging
 from pathlib import Path
@@ -26,6 +26,7 @@ from file_tagger.modern_context import (
     ModernIndexingUnavailable,
     ModernSearchUnavailable,
     ModernRuntime,
+    ReadinessSnapshot,
     _FreshGeminiEmbeddingGateway,
     initialize_modern_runtime,
 )
@@ -181,6 +182,114 @@ def test_modern_runtime_wait_for_readiness_returns_published_report(
     runtime._readiness_thread = ActiveThread()  # type: ignore[assignment]
 
     assert runtime.wait_for_readiness(timeout_seconds=0.01) is report
+
+
+def test_modern_runtime_publishes_generation_qualified_readiness_snapshot(
+    tmp_path, monkeypatch
+) -> None:
+    del monkeypatch
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    report = ReadinessReport(ready=True, provider="lmstudio")
+
+    async def fake_check(_gateway, _selections):
+        return report
+
+    runtime._check_readiness = fake_check
+    completion = Future()
+    with runtime._lock:
+        runtime._readiness_generation = 1
+    runtime._initialize_readiness(
+        1,
+        runtime.provider_generation,
+        completion,
+        None,
+    )
+
+    snapshot = runtime.readiness_snapshot
+    assert isinstance(snapshot, ReadinessSnapshot)
+    assert snapshot.report is report
+    assert snapshot.provider == "lmstudio"
+    assert snapshot.provider_generation == runtime.provider_generation
+    assert snapshot.selection_generation == runtime.lmstudio_selections_generation
+
+    with pytest.raises(FrozenInstanceError):
+        snapshot.provider = "gemini"  # type: ignore[misc]
+
+
+def test_modern_runtime_snapshot_is_invalidated_by_provider_change(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="lmstudio")
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    report = ReadinessReport(ready=True, provider="lmstudio")
+
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+
+    runtime.start_readiness = lambda on_complete=None: Future()
+    provider_generation = runtime.provider_generation
+    runtime.apply_provider("gemini")
+
+    assert runtime.provider_generation == provider_generation + 1
+    assert runtime.readiness_snapshot is None
+
+
+def test_modern_runtime_snapshot_is_invalidated_by_lmstudio_selection_change(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="lmstudio")
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    report = ReadinessReport(ready=True, provider="lmstudio")
+
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+
+    provider_generation = runtime.provider_generation
+    selection_generation = runtime.lmstudio_selections_generation
+    runtime.apply_model_selections(
+        {
+            "generation": "generation-b",
+            "decision": "decision-b",
+            "embedding": "embedding-b",
+        }
+    )
+
+    assert runtime.provider_generation == provider_generation + 1
+    assert runtime.lmstudio_selections_generation == selection_generation + 1
+    assert runtime.readiness_snapshot is None
+
+
+def test_modern_runtime_snapshot_property_returns_none_for_mismatched_generations(
+    tmp_path, monkeypatch
+) -> None:
+    del monkeypatch
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    report = ReadinessReport(ready=True, provider="lmstudio")
+
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+        runtime._provider_generation += 1
+
+    assert runtime.readiness_snapshot is None
 
 
 def test_modern_runtime_seeds_active_gemini_provider_and_key(
