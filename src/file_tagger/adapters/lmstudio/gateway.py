@@ -32,6 +32,11 @@ ModelRole = Literal["embedding", "decision", "generation"]
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
 
 
+class _ModelLeaseState:
+    def __init__(self) -> None:
+        self.active = True
+
+
 def _profile_digest(
     model: LMStudioModel,
     role: ModelRole,
@@ -54,7 +59,7 @@ def _profile_digest(
 class LMStudioGateway:
     provider = "lmstudio"
     _model_lease_lock: ClassVar[threading.Lock] = threading.Lock()
-    _model_lease_owner: ClassVar[ContextVar[asyncio.Task[Any] | None]] = (
+    _model_lease_owner: ClassVar[ContextVar[_ModelLeaseState | None]] = (
         ContextVar("lmstudio_model_lease_owner", default=None)
     )
 
@@ -396,8 +401,8 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
-        lease_owner = asyncio.current_task()
-        if self._model_lease_owner.get() is not None:
+        inherited_state = self._model_lease_owner.get()
+        if inherited_state is not None and inherited_state.active:
             raise RuntimeError(
                 "The caller already owns an LM Studio model lease in this task "
                 "context, possibly inherited by a child task; "
@@ -405,7 +410,8 @@ class LMStudioGateway:
             )
 
         await self._acquire_model_lease_lock()
-        owner_token = self._model_lease_owner.set(lease_owner)
+        lease_state = _ModelLeaseState()
+        self._model_lease_owner.set(lease_state)
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
         try:
@@ -462,7 +468,7 @@ class LMStudioGateway:
                 try:
                     self._model_lease_lock.release()
                 finally:
-                    self._model_lease_owner.reset(owner_token)
+                    lease_state.active = False
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:
         if not isinstance(instance_id, str) or not instance_id.strip():

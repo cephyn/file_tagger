@@ -2365,6 +2365,62 @@ def test_rag_stream_emits_gateway_fragments_before_answer_is_complete() -> None:
     assert answer.citations == evidence[0].citations
 
 
+def test_rag_stream_cancellation_closes_upstream_iterator_and_awaits_anext() -> None:
+    evidence = _evidence()
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        closed = False
+        next_tasks: list[asyncio.Task[object]] = []
+
+        class BlockingStreamingGateway:
+            async def chat_stream(
+                self,
+                model: str,
+                *,
+                messages: Sequence[Mapping[str, Any]],
+                schema: Mapping[str, Any] | None = None,
+                keep_alive: float | str | None = "5m",
+            ):
+                nonlocal closed
+                del model, messages, schema, keep_alive
+                try:
+                    task = asyncio.current_task()
+                    assert task is not None
+                    next_tasks.append(task)
+                    started.set()
+                    await release.wait()
+                    yield "never emitted"
+                finally:
+                    closed = True
+
+        service = RagService(gateway=BlockingStreamingGateway())
+
+        async def consume() -> None:
+            async for _ in service.answer_question_stream_async(
+                "Find suitable encounters",
+                evidence,
+            ):
+                pytest.fail("blocked gateway should not emit")
+
+        consumer = asyncio.create_task(consume())
+        await asyncio.wait_for(started.wait(), timeout=0.2)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+
+        try:
+            assert closed is True
+            assert next_tasks
+            assert all(task.done() for task in next_tasks)
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
 def test_follow_up_reuses_evidence_for_changed_question_and_same_retrieval_context() -> None:
     evidence = _evidence()
     search = FakeSearch({"initial": evidence})

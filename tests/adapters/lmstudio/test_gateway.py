@@ -153,13 +153,23 @@ def test_native_catalog_normalizes_object_fields() -> None:
     assert "vision" in models[0].capabilities
 
 
-def test_v1_base_url_is_saved_as_origin_for_requests() -> None:
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://127.0.0.1:1234",
+        "http://127.0.0.1:1234/v1",
+        "http://127.0.0.1:1234/v1/",
+    ],
+)
+def test_base_url_is_saved_as_origin_without_duplicate_v1_paths(
+    base_url: str,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/v1/models"
         return httpx.Response(200, json=CATALOG)
 
     gateway = LMStudioGateway(
-        "http://127.0.0.1:1234/v1",
+        base_url,
         client=httpx.AsyncClient(
             transport=httpx.MockTransport(handler),
             follow_redirects=False,
@@ -1412,6 +1422,34 @@ def test_chat_stream_unloads_when_consumer_closes_early(stream_api: str) -> None
         assert requests == _STREAM_REQUESTS
 
     asyncio.run(consume_one_then_close())
+
+
+@pytest.mark.parametrize("stream_api", ["native", "fallback"])
+def test_chat_stream_completes_when_fresh_tasks_advance_generator(
+    stream_api: str,
+) -> None:
+    gateway, requests = _stream_lifecycle_gateway(
+        stream_api,
+        (
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":" world"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ),
+    )
+
+    async def consume_in_fresh_tasks() -> None:
+        stream = gateway.chat_stream(
+            "llm-key",
+            messages=[{"role": "user", "content": "Say hello"}],
+        )
+        assert await asyncio.create_task(anext(stream)) == "Hello"
+        assert await asyncio.create_task(anext(stream)) == " world"
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.create_task(anext(stream))
+
+    asyncio.run(consume_in_fresh_tasks())
+
+    assert requests == _STREAM_REQUESTS
 
 
 @pytest.mark.parametrize("stream_api", ["native", "fallback"])

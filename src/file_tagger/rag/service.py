@@ -1330,71 +1330,102 @@ async def _generate_answer_stream_async(
                 schema=answer_schema(),
             )
             iterator = stream.__aiter__()
-            while True:
-                next_fragment = asyncio.create_task(anext(iterator))
-                while not next_fragment.done():
-                    if cancellation_check is not None and cancellation_check():
-                        next_fragment.cancel()
+            next_fragment: asyncio.Task[str] | None = None
+            primary_error: BaseException | None = None
+            try:
+                while True:
+                    next_fragment = asyncio.create_task(anext(iterator))
+                    while not next_fragment.done():
+                        if cancellation_check is not None and cancellation_check():
+                            raise asyncio.CancelledError
                         try:
-                            await next_fragment
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
-                        raise asyncio.CancelledError
+                            await asyncio.wait_for(
+                                asyncio.shield(next_fragment),
+                                timeout=0.05,
+                            )
+                        except TimeoutError:
+                            continue
+                        except StopAsyncIteration:
+                            break
                     try:
-                        await asyncio.wait_for(
-                            asyncio.shield(next_fragment),
-                            timeout=0.05,
-                        )
-                    except TimeoutError:
-                        continue
+                        fragment = next_fragment.result()
                     except StopAsyncIteration:
                         break
-                    except asyncio.CancelledError:
-                        raise
-                try:
-                    fragment = next_fragment.result()
-                except StopAsyncIteration:
-                    break
-                if cancellation_check is not None and cancellation_check():
-                    raise asyncio.CancelledError
-                if not isinstance(fragment, str) or not fragment:
-                    continue
-                accumulated += fragment
-                if mode is None:
-                    stripped = accumulated.lstrip()
-                    if stripped:
-                        mode = "json" if stripped.startswith("{") else "plain"
-                if mode == "plain":
-                    yield fragment, None
-                    emitted_answer += fragment
-                    continue
+                    if cancellation_check is not None and cancellation_check():
+                        raise asyncio.CancelledError
+                    if not isinstance(fragment, str) or not fragment:
+                        continue
+                    accumulated += fragment
+                    if mode is None:
+                        stripped = accumulated.lstrip()
+                        if stripped:
+                            mode = "json" if stripped.startswith("{") else "plain"
+                    if mode == "plain":
+                        yield fragment, None
+                        emitted_answer += fragment
+                        continue
 
-                match = re.search(r'"answer"\s*:\s*"', accumulated)
-                if match is None:
-                    continue
-                raw_answer = accumulated[match.end():]
-                closing = _find_unescaped_quote(raw_answer)
-                candidate = raw_answer if closing is None else raw_answer[:closing]
-                try:
-                    decoded = json.loads('"' + candidate + '"')
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(decoded, str) and decoded.startswith(emitted_answer):
-                    delta = decoded[len(emitted_answer):]
-                    if delta:
-                        emitted_answer = decoded
-                        yield delta, None
+                    match = re.search(r'"answer"\s*:\s*"', accumulated)
+                    if match is None:
+                        continue
+                    raw_answer = accumulated[match.end():]
+                    closing = _find_unescaped_quote(raw_answer)
+                    candidate = (
+                        raw_answer
+                        if closing is None
+                        else raw_answer[:closing]
+                    )
+                    try:
+                        decoded = json.loads('"' + candidate + '"')
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if (
+                        isinstance(decoded, str)
+                        and decoded.startswith(emitted_answer)
+                    ):
+                        delta = decoded[len(emitted_answer):]
+                        if delta:
+                            emitted_answer = decoded
+                            yield delta, None
 
-            if mode == "json" or (mode is None and accumulated.lstrip().startswith("{")):
-                answer = parse_cited_answer(question, accumulated, bounded)
-            else:
-                answer = CitedAnswer(
-                    question=question,
-                    text=accumulated,
-                    evidence=bounded,
-                )
-            yield "", answer
-            return
+                if mode == "json" or (
+                    mode is None and accumulated.lstrip().startswith("{")
+                ):
+                    answer = parse_cited_answer(question, accumulated, bounded)
+                else:
+                    answer = CitedAnswer(
+                        question=question,
+                        text=accumulated,
+                        evidence=bounded,
+                    )
+                yield "", answer
+                return
+            except BaseException as exc:
+                primary_error = exc
+                raise
+            finally:
+                try:
+                    if next_fragment is not None:
+                        if not next_fragment.done():
+                            next_fragment.cancel()
+                        await asyncio.gather(
+                            next_fragment,
+                            return_exceptions=True,
+                        )
+                finally:
+                    close = getattr(iterator, "aclose", None)
+                    if callable(close):
+                        try:
+                            closed = close()
+                            if inspect.isawaitable(closed):
+                                await closed
+                        except BaseException as close_error:
+                            if primary_error is None:
+                                raise
+                            primary_error.add_note(
+                                "RAG answer stream cleanup failed: "
+                                f"{type(close_error).__name__}: {close_error}"
+                            )
         except GenerationContextRejectedError:
             if len(bounded) <= 1 or retries >= max_context_retries:
                 raise

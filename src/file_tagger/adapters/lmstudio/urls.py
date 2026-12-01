@@ -25,7 +25,7 @@ def validate_lmstudio_base_url(base_url: str) -> str:
         raise ValueError("LM Studio base URL must use HTTP.")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("LM Studio base URL must not include credentials.")
-    if parsed.path not in ("", "/"):
+    if parsed.path not in ("", "/", "/v1", "/v1/"):
         raise ValueError("LM Studio base URL must not include a path.")
     if parsed.query or parsed.fragment:
         raise ValueError("LM Studio base URL must not include a query or fragment.")
@@ -57,4 +57,6 @@ def validate_lmstudio_base_url(base_url: str) -> str:
     origin = f"http://{origin_host}"
     if port is not None:
         origin = f"{origin}:{port}"
-    return origin
+    if parsed.path in ("", "/"):
+        return origin
+    return f"{origin}/v1"
