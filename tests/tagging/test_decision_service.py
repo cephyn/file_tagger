@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,7 +11,7 @@ from file_tagger.adapters.lmstudio.gateway import LMStudioGateway
 from file_tagger.domain.contracts import TagDecision
 from file_tagger.domain.errors import GeminiUnavailableError, ModelIncompatibleError
 from file_tagger.tagging.cache import CachedTagRecommendations
-from file_tagger.tagging.decision_service import decide_tags
+from file_tagger.tagging.decision_service import decide_tags, decide_tags_async
 
 
 class FakeGateway:
@@ -52,6 +54,57 @@ def choice(decision: str, confidence: float) -> dict[str, Any]:
         "probabilities": probabilities,
         "confidence": confidence,
     }
+
+
+def test_lmstudio_decision_role_batch_covers_all_system_one_questions() -> None:
+    events: list[str] = []
+
+    class LMStudioDecisionGateway:
+        provider = "lmstudio"
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            events.append(f"enter:{model}")
+            yield SimpleNamespace(key=model)
+            events.append(f"exit:{model}")
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del state
+            events.append(f"system_one:{model}:{len(questions)}")
+            return SimpleNamespace(
+                answers={
+                    name: choice("accept", 0.9)
+                    for name in questions
+                }
+            )
+
+    gateway = LMStudioDecisionGateway()
+
+    result = asyncio.run(
+        decide_tags_async(
+            "encounter table",
+            ["dungeon", "rpg", "invoice"],
+            "decision-key",
+            gateway=gateway,
+        )
+    )
+
+    assert [item.tag for item in result.accepted] == [
+        "dungeon",
+        "rpg",
+        "invoice",
+    ]
+    assert events == [
+        "enter:decision-key",
+        "system_one:decision-key:3",
+        "exit:decision-key",
+    ]
 
 
 def test_tag_decision_uses_one_installed_model_request() -> None:

@@ -81,6 +81,7 @@ async def decide_tags_async(
     model: str = DEFAULT_DECISION_MODEL,
     *,
     gateway: DecisionGateway | None = None,
+    lmstudio_role_batch: bool = True,
 ) -> TagDecisionResult:
     checked_candidates = _validate_request(document_state, candidates, model)
     questions, question_candidates = _build_questions(checked_candidates)
@@ -95,11 +96,26 @@ async def decide_tags_async(
     owns_gateway = gateway is None
     selected_gateway: DecisionGateway = gateway or LMStudioGateway()
     try:
-        response = await selected_gateway.system_one(
-            model.strip(),
-            state=document_state,
-            questions=questions,
+        lmstudio_batch = (
+            lmstudio_role_batch
+            and model.strip() != GEMINI_DECISION_MODEL
+            and getattr(selected_gateway, "provider", None) == "lmstudio"
+            and callable(getattr(selected_gateway, "role_batch", None))
         )
+        if lmstudio_batch:
+            role_batch = getattr(selected_gateway, "role_batch")
+            async with role_batch(model.strip()):
+                response = await selected_gateway.system_one(
+                    model.strip(),
+                    state=document_state,
+                    questions=questions,
+                )
+        else:
+            response = await selected_gateway.system_one(
+                model.strip(),
+                state=document_state,
+                questions=questions,
+            )
     finally:
         if owns_gateway:
             await _close_gateway(selected_gateway)

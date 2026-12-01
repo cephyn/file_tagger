@@ -231,18 +231,31 @@ async def recommend_tags_async(
             and getattr(selected_gateway, "provider", None) == "lmstudio"
             and callable(getattr(selected_gateway, "role_batch", None))
         )
+        lmstudio_decision_role_batch = (
+            decision_model.strip() != GEMINI_DECISION_MODEL
+            and getattr(selected_decision_gateway, "provider", None) == "lmstudio"
+            and callable(getattr(selected_decision_gateway, "role_batch", None))
+        )
         resolved_candidate_digest = await _model_digest(
             selected_gateway,
             role="generation",
             model=candidate_model,
             digest=candidate_model_digest,
         )
-        resolved_decision_digest = await _model_digest(
-            selected_decision_gateway,
-            role="decision",
-            model=decision_model,
-            digest=decision_model_digest,
-        )
+        if lmstudio_decision_role_batch:
+            resolved_decision_digest = (
+                decision_model_digest.strip()
+                if decision_model_digest is not None
+                and decision_model_digest.strip()
+                else None
+            )
+        else:
+            resolved_decision_digest = await _model_digest(
+                selected_decision_gateway,
+                role="decision",
+                model=decision_model,
+                digest=decision_model_digest,
+            )
         early_existing = tuple(
             dict.fromkeys(
                 existing_tag
@@ -361,12 +374,13 @@ async def recommend_tags_async(
                 model=candidate_model,
                 digest=candidate_model_digest,
             )
-        resolved_decision_digest = await _model_digest(
-            selected_decision_gateway,
-            role="decision",
-            model=decision_model,
-            digest=decision_model_digest,
-        )
+        if not lmstudio_decision_role_batch:
+            resolved_decision_digest = await _model_digest(
+                selected_decision_gateway,
+                role="decision",
+                model=decision_model,
+                digest=decision_model_digest,
+            )
         if cache is not None and not force_refresh:
             cached = cache.lookup(
                 file_hash,
@@ -432,7 +446,37 @@ async def recommend_tags_async(
             existing_spelling=existing_spelling,
         )
         decisions: tuple[TagDecision, ...] = ()
-        if candidates:
+        lmstudio_decision_batch = (
+            candidates
+            and decision_model.strip() != GEMINI_DECISION_MODEL
+            and getattr(selected_decision_gateway, "provider", None) == "lmstudio"
+            and callable(getattr(selected_decision_gateway, "role_batch", None))
+        )
+        if lmstudio_decision_batch:
+            role_batch = getattr(selected_decision_gateway, "role_batch")
+            async with role_batch(decision_model):
+                resolved_decision_digest = await _model_digest(
+                    selected_decision_gateway,
+                    role="decision",
+                    model=decision_model,
+                    digest=decision_model_digest,
+                )
+                decision_result = await decide_tags_async(
+                    document_state,
+                    candidates,
+                    decision_model,
+                    gateway=selected_decision_gateway,
+                    lmstudio_role_batch=False,
+                )
+            decisions = tuple(
+                _typed_decision(
+                    decision,
+                    is_new=_tag_key(decision.tag) in generated_keys,
+                    confirmation_threshold=confirmation_threshold,
+                )
+                for decision in decision_result.decisions
+            )
+        elif candidates:
             decision_result = decide_tags(
                 document_state,
                 candidates,

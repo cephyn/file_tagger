@@ -2908,6 +2908,84 @@ def test_lmstudio_generation_context_split_calls_remain_in_one_batch() -> None:
     assert events.index("exit:candidate-key") < events.index("decision")
 
 
+def test_lmstudio_decision_batch_starts_after_generation_batch() -> None:
+    events: list[str] = []
+
+    class RoleBatchedLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.chat_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            events.append(f"enter:{model}")
+            yield SimpleNamespace(key=model)
+            events.append(f"exit:{model}")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"{role}-digest",
+                context_length=32_768,
+                capabilities=("completion",) if role == "generation" else ("systemone",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            self.chat_calls += 1
+            return json.dumps({"candidates": ["generated tag"]})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state
+            events.append("decision")
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    gateway = RoleBatchedLMStudioGateway()
+    result = asyncio.run(
+        recommend_tags_async(
+            "model batching document",
+            file_hash="lmstudio-decision-batch-order",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert result.decisions
+    assert gateway.chat_calls == 1
+    assert events.count("enter:candidate-key") == 1
+    assert events.count("enter:decision-key") == 1
+    assert events.index("exit:candidate-key") < events.index("enter:decision-key")
+    assert events.index("decision") < events.index("exit:decision-key")
+
+
 def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
     class LMStudioCacheGateway:
         provider = "lmstudio"
