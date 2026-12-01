@@ -176,11 +176,14 @@ class _FreshLMStudioEmbeddingGateway:
                 remaining = self._active_role_batches.get(loop, 0) - 1
                 if remaining > 0:
                     self._active_role_batches[loop] = remaining
+                    should_close = False
                 else:
                     self._active_role_batches.pop(loop, None)
-                if self._gateways.get(loop) is gateway:
-                    self._gateways.pop(loop, None)
-            await gateway.close()
+                    if self._gateways.get(loop) is gateway:
+                        self._gateways.pop(loop, None)
+                    should_close = True
+            if should_close:
+                await gateway.close()
 
     async def close(self) -> None:
         with self._gateway_lock:

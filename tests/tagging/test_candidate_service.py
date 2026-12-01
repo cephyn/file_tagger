@@ -2424,6 +2424,92 @@ def test_runtime_lmstudio_embedding_wrapper_uses_one_role_batch(
     assert embedding_gateway._gateways == {}
 
 
+def test_runtime_lmstudio_embedding_wrapper_closes_after_last_concurrent_role_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import file_tagger.modern_context as modern_context
+
+    class FakeLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(
+            self,
+            base_url: str,
+            *,
+            api_token: str | None = None,
+        ) -> None:
+            del base_url, api_token
+            self.closed = False
+            self.close_calls = 0
+            self.embed_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str, **kwargs: Any):
+            del kwargs
+            yield SimpleNamespace(key=model)
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, kwargs
+            if self.closed:
+                raise RuntimeError("gateway closed while a role batch remained")
+            self.embed_calls += 1
+            return (tuple(0.1 for _ in range(768)),)
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            self.closed = True
+
+    created: list[FakeLMStudioGateway] = []
+
+    def gateway_factory(
+        base_url: str,
+        *,
+        api_token: str | None = None,
+    ) -> FakeLMStudioGateway:
+        gateway = FakeLMStudioGateway(base_url, api_token=api_token)
+        created.append(gateway)
+        return gateway
+
+    monkeypatch.setattr(modern_context, "LMStudioGateway", gateway_factory)
+
+    async def exercise() -> None:
+        wrapper = modern_context._FreshLMStudioEmbeddingGateway(
+            "http://127.0.0.1:1234",
+            None,
+        )
+        first_entered = asyncio.Event()
+        second_entered = asyncio.Event()
+        first_exited = asyncio.Event()
+
+        async def first_batch() -> None:
+            async with wrapper.role_batch("embedding-key"):
+                first_entered.set()
+                await second_entered.wait()
+            first_exited.set()
+
+        async def second_batch() -> None:
+            await first_entered.wait()
+            async with wrapper.role_batch("embedding-key"):
+                second_entered.set()
+                await first_exited.wait()
+                await wrapper.embed("embedding-key", "second batch")
+
+        await asyncio.gather(first_batch(), second_batch())
+
+    asyncio.run(exercise())
+
+    assert len(created) == 1
+    gateway = created[0]
+    assert gateway.embed_calls == 1
+    assert gateway.close_calls == 1
+    assert gateway.closed
+
+
 def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
     class LMStudioEmbeddingGateway:
         provider = "lmstudio"
