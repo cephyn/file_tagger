@@ -912,6 +912,23 @@ def _runtime_readiness_configuration(
                 embedding_profile.model if embedding_profile is not None else None
             ):
                 return None
+        for role, snapshot_profile in (
+            ("generation", candidate_profile),
+            ("decision", decision_profile),
+            ("embedding", embedding_profile),
+        ):
+            if snapshot_profile is None:
+                continue
+            runtime_digests = _runtime_authoritative_profile_digests(
+                runtime,
+                role,
+                snapshot_profile.model,
+            )
+            if runtime_digests and any(
+                digest != snapshot_profile.digest
+                for digest in runtime_digests
+            ):
+                return None
         return (
             candidate_profile.model,
             decision_profile.model,
@@ -956,6 +973,57 @@ def _runtime_provider(runtime: Any | None) -> str | None:
     if candidate_model == "gemini-4-hydrogen":
         return "gemini"
     return None
+
+
+def _runtime_authoritative_profile_digests(
+    runtime: Any | None,
+    role: str,
+    model: str,
+) -> tuple[str, ...]:
+    if runtime is None:
+        return ()
+
+    report = getattr(runtime, "readiness", _MISSING_RUNTIME_VALUE)
+    if report is not _MISSING_RUNTIME_VALUE:
+        if report is not None:
+            selected_profile = getattr(report, "selected_profile", None)
+            if callable(selected_profile):
+                profile = selected_profile(role)
+                if isinstance(profile, ModelProfile) and profile.model == model:
+                    return (profile.digest,)
+                return ()
+
+    selected_profile = getattr(runtime, "selected_profile", None)
+    if callable(selected_profile):
+        try:
+            profile = selected_profile(role)
+        except (TypeError, ValueError):
+            profile = None
+        if isinstance(profile, ModelProfile) and profile.model == model:
+            return (profile.digest,)
+        return ()
+
+    property_names = {
+        "generation": ("generation_profile", "candidate_profile"),
+        "decision": ("decision_profile",),
+        "embedding": ("embedding_profile",),
+    }.get(role, ())
+    if property_names:
+        profile_values = tuple(
+            getattr(runtime, name, _MISSING_RUNTIME_VALUE)
+            for name in property_names
+        )
+        digests: list[str] = []
+        for profile in profile_values:
+            if (
+                isinstance(profile, ModelProfile)
+                and profile.model == model
+                and isinstance(profile.digest, str)
+                and profile.digest.strip()
+            ):
+                digests.append(profile.digest)
+        return tuple(dict.fromkeys(digests))
+    return ()
 
 
 def _lmstudio_embedding_role_batch(

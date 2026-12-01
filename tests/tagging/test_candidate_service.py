@@ -1772,6 +1772,127 @@ def test_production_tag_suggester_rejects_forged_snapshot_model_identity(
     assert gateway.decision_calls == []
 
 
+def test_production_tag_suggester_rejects_snapshot_profile_digest_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "stale-profile-digests.txt"
+    source.write_text("stale profile digests", encoding="utf-8")
+
+    old_generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:old-candidate",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    old_decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:old-decision",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    old_embedding_profile = ModelProfile(
+        role="embedding",
+        model="embedding-a",
+        digest="sha256:old-embedding",
+        context_length=32_768,
+        dimensions=256,
+        capabilities=("embedding",),
+    )
+    old_report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(
+            old_generation_profile,
+            old_decision_profile,
+            old_embedding_profile,
+        ),
+        selected_models=RequiredModels(
+            embedding="embedding-a",
+            decision="decision-a",
+            generation="candidate-a",
+        ),
+    )
+    stale_snapshot = ReadinessSnapshot(
+        report=old_report,
+        provider="lmstudio",
+        provider_generation=7,
+        selection_generation=11,
+    )
+
+    current_generation_profile = old_generation_profile.model_copy(
+        update={"digest": "sha256:new-candidate"}
+    )
+    current_decision_profile = old_decision_profile.model_copy(
+        update={"digest": "sha256:new-decision"}
+    )
+    current_embedding_profile = old_embedding_profile.model_copy(
+        update={"digest": "sha256:new-embedding"}
+    )
+    current_report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(
+            current_generation_profile,
+            current_decision_profile,
+            current_embedding_profile,
+        ),
+        selected_models=RequiredModels(
+            embedding="embedding-a",
+            decision="decision-a",
+            generation="candidate-a",
+        ),
+    )
+
+    class ChangedDigestRuntime:
+        session_factory = factory
+        readiness_snapshot = stale_snapshot
+        readiness = current_report
+        candidate_model = "candidate-a"
+        decision_model = "decision-a"
+        embedding_profile = current_embedding_profile
+        active_provider = "lmstudio"
+        provider_generation = 7
+        lmstudio_selections_generation = 11
+
+        def start_readiness(self) -> None:
+            raise AssertionError("stale snapshot digests must not start refresh")
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            del timeout_seconds
+            raise AssertionError("stale snapshot digests must not wait or refresh")
+
+    class CacheLookupMustNotRun(InMemoryTagRecommendationCache):
+        def lookup(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("stale snapshot digest must be rejected before cache lookup")
+
+    runtime = ChangedDigestRuntime()
+    gateway = FakeGateway(["must-not-infer"])
+
+    with pytest.raises(
+        ValueError,
+        match="stale|incomplete|digest",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=gateway,
+            cache=CacheLookupMustNotRun(),
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert gateway.chat_calls == []
+    assert gateway.decision_calls == []
+
+
 def test_production_tag_suggester_ready_snapshot_does_not_wait(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
