@@ -415,6 +415,50 @@ def test_model_lease_rejects_same_task_nesting_and_unwinds_outer_lease(
     assert seen == ["load:llm-key", "unload:owned-instance"]
 
 
+def test_model_lease_rejects_child_task_nesting_and_unloads_outer_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+        max_context_length=4096,
+        loaded=False,
+    )
+    gateway = LMStudioGateway()
+    seen: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        seen.append(f"load:{model_key}")
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        seen.append(f"unload:{instance_id}")
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def child_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            pytest.fail("inherited nested lease should be rejected")
+
+    async def use_lease() -> None:
+        async with gateway.model_lease("llm-key"):
+            child = asyncio.create_task(child_lease())
+            with pytest.raises(RuntimeError, match="nested leases are not supported"):
+                await child
+
+    asyncio.run(asyncio.wait_for(use_lease(), timeout=0.2))
+
+    assert seen == ["load:llm-key", "unload:owned-instance"]
+
+
 def test_model_lease_propagates_unload_failure_without_primary_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -286,9 +286,10 @@ class LMStudioGateway:
         self._validate_model(model)
         requested_model = model.strip()
         lease_owner = asyncio.current_task()
-        if self._model_lease_owner.get() is lease_owner:
+        if self._model_lease_owner.get() is not None:
             raise RuntimeError(
-                "The caller already owns an LM Studio model lease in this task; "
+                "The caller already owns an LM Studio model lease in this task "
+                "context, possibly inherited by a child task; "
                 "nested leases are not supported."
             )
 
