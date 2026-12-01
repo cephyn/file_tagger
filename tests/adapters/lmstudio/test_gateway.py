@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from typing import Any
 
 import httpx
 import pytest
@@ -123,6 +124,128 @@ def test_model_lease_preserves_existing_ownership_without_load_or_unload() -> No
     asyncio.run(use_lease())
 
     assert seen == ["/api/v1/models", "operation"]
+
+
+@pytest.mark.parametrize(
+    ("operation", "model_key", "model_type", "endpoint"),
+    [
+        (
+            lambda gateway: gateway.chat(
+                "generation-key",
+                messages=({"role": "user", "content": "Generate"},),
+            ),
+            "generation-key",
+            "llm",
+            "/v1/chat/completions",
+        ),
+        (
+            lambda gateway: gateway.system_one(
+                "decision-key",
+                state="state",
+                questions={"candidate": {"type": "choice"}},
+            ),
+            "decision-key",
+            "decision",
+            "/v1/systemone",
+        ),
+        (
+            lambda gateway: gateway.embed("embedding-key", "Embed this"),
+            "embedding-key",
+            "embedding",
+            "/v1/embeddings",
+        ),
+    ],
+)
+def test_operation_lifecycle_loads_executes_and_unloads_each_role(
+    operation: Any,
+    model_key: str,
+    model_type: str,
+    endpoint: str,
+) -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "key": model_key,
+                            "display_name": model_key,
+                            "type": model_type,
+                            "max_context_length": 8192,
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            assert __import__("json").loads(request.content) == {"model": model_key}
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": f"{model_key}-instance"},
+            )
+        if request.url.path == endpoint:
+            if endpoint == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "generated"}}]},
+                )
+            if endpoint == "/v1/systemone":
+                return httpx.Response(
+                    200,
+                    json={"answers": {"candidate": {"type": "choice"}}},
+                )
+            return httpx.Response(200, json={"data": [{"embedding": [0.1]}]})
+        if request.url.path == "/api/v1/models/unload":
+            assert __import__("json").loads(request.content) == {
+                "instance_id": f"{model_key}-instance"
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "status": "unloaded",
+                    "instance_id": f"{model_key}-instance",
+                },
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    asyncio.run(operation(gateway))
+
+    assert requests == [
+        ("GET", "/api/v1/models"),
+        ("POST", "/api/v1/models/load"),
+        ("POST", endpoint),
+        ("POST", "/api/v1/models/unload"),
+    ]
+
+
+def test_catalog_only_operations_do_not_load_or_unload() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path != "/api/v1/models":
+            pytest.fail(f"unexpected lifecycle request: {request.url.path}")
+        return httpx.Response(200, json=CATALOG)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    asyncio.run(gateway.list_models())
+    asyncio.run(gateway.model_profile("generation", "llm-key"))
+
+    assert requests == [
+        ("GET", "/api/v1/models"),
+        ("GET", "/api/v1/models"),
+    ]
 
 
 def test_model_lease_loads_runs_and_unloads_owned_instance() -> None:
@@ -761,8 +884,12 @@ def test_connection_timeout_and_malformed_json_are_translated() -> None:
 
 def test_chat_uses_model_key_schema_and_converts_image_bytes() -> None:
     seen: list[dict[str, object]] = []
+    requests: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json=CATALOG)
         seen.append(request.read())
         payload = __import__("json").loads(request.content)
         assert request.url.path == "/v1/chat/completions"
@@ -799,6 +926,10 @@ def test_chat_uses_model_key_schema_and_converts_image_bytes() -> None:
 
     assert content == '{"intents":["locate"]}'
     assert seen
+    assert requests == [
+        ("GET", "/api/v1/models"),
+        ("POST", "/v1/chat/completions"),
+    ]
     encoded = base64.b64encode(image).decode("ascii")
     posted = __import__("json").loads(seen[0])
     assert posted["messages"][1]["content"][1]["image_url"]["url"].endswith(
@@ -808,7 +939,9 @@ def test_chat_uses_model_key_schema_and_converts_image_bytes() -> None:
 
 def test_chat_rejects_empty_output_and_streams_sse_chunks_in_order() -> None:
     def empty_handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json=CATALOG)
+        assert request.url.path == "/v1/chat/completions"
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": ""}}]},
@@ -856,8 +989,31 @@ def test_chat_rejects_empty_output_and_streams_sse_chunks_in_order() -> None:
 
 def test_embed_posts_batch_and_validates_vectors() -> None:
     seen: list[dict[str, object]] = []
+    requests: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json=CATALOG)
+        if request.url.path == "/api/v1/models/load":
+            assert __import__("json").loads(request.content) == {
+                "model": "embedding-key"
+            }
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "embedding-instance"},
+            )
+        if request.url.path == "/api/v1/models/unload":
+            assert __import__("json").loads(request.content) == {
+                "instance_id": "embedding-instance"
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "status": "unloaded",
+                    "instance_id": "embedding-instance",
+                },
+            )
         payload = __import__("json").loads(request.content)
         seen.append(payload)
         assert request.url.path == "/v1/embeddings"
@@ -887,6 +1043,12 @@ def test_embed_posts_batch_and_validates_vectors() -> None:
     assert len(vectors) == 2
     assert len(vectors[0]) == 768
     assert seen[0]["input"] == ["first", "second"]
+    assert requests == [
+        ("GET", "/api/v1/models"),
+        ("POST", "/api/v1/models/load"),
+        ("POST", "/v1/embeddings"),
+        ("POST", "/api/v1/models/unload"),
+    ]
 
     with pytest.raises(EmbeddingContextRejectedError):
         asyncio.run(
