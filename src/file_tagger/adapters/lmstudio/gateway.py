@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 import threading
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ from .urls import DEFAULT_LM_STUDIO_BASE_URL, validate_lmstudio_base_url
 
 ModelRole = Literal["embedding", "decision", "generation"]
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
+DEFAULT_LM_STUDIO_IDLE_TIMEOUT_SECONDS = 30.0
 
 
 class _ModelLeaseState:
@@ -119,6 +121,26 @@ class _RoleBatchState:
         )
 
 
+class _OwnedResidency:
+    def __init__(
+        self,
+        gateway: LMStudioGateway,
+        model: LMStudioModel,
+        instance_id: str,
+        token: object,
+        last_used: float,
+        generation: int,
+    ) -> None:
+        self.gateway = gateway
+        self.model = model
+        self.model_key = model.key
+        self.instance_id = instance_id
+        self.token = token
+        self.last_used = last_used
+        self.generation = generation
+        self.timer: threading.Timer | None = None
+
+
 def _profile_digest(
     model: LMStudioModel,
     role: ModelRole,
@@ -143,6 +165,9 @@ class LMStudioGateway:
     _model_lease_lock: ClassVar[threading.Lock] = threading.Lock()
     _model_lease_state_lock: ClassVar[threading.Lock] = threading.Lock()
     _active_model_lease: ClassVar[_ModelLeaseState | None] = None
+    _owned_residency_lock: ClassVar[threading.Lock] = threading.Lock()
+    _owned_residency: ClassVar[_OwnedResidency | None] = None
+    _owned_residency_generation: ClassVar[int] = 0
     _model_lease_owner: ClassVar[ContextVar[_ModelLeaseState | None]] = (
         ContextVar("lmstudio_model_lease_owner", default=None)
     )
@@ -157,9 +182,14 @@ class LMStudioGateway:
         *,
         client: Any | None = None,
         timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        idle_timeout_seconds: float = DEFAULT_LM_STUDIO_IDLE_TIMEOUT_SECONDS,
     ) -> None:
         if timeout_seconds <= 0:
             raise LMStudioTimeoutError("LM Studio request timeout must be positive.")
+        if idle_timeout_seconds < 0:
+            raise LMStudioTimeoutError(
+                "LM Studio idle residency timeout must not be negative."
+            )
         normalized_base_url = validate_lmstudio_base_url(base_url)
         self.base_url = (
             normalized_base_url[:-3]
@@ -167,6 +197,7 @@ class LMStudioGateway:
             else normalized_base_url
         )
         self.timeout_seconds = float(timeout_seconds)
+        self.idle_timeout_seconds = float(idle_timeout_seconds)
         self._api_token = (
             api_token.strip()
             if isinstance(api_token, str) and api_token.strip()
@@ -181,6 +212,246 @@ class LMStudioGateway:
                 follow_redirects=False,
             )
         )
+        self._closed = False
+        self._close_lock = asyncio.Lock()
+
+    @classmethod
+    def _cancel_residency_locked(
+        cls,
+        residency: _OwnedResidency,
+    ) -> bool:
+        if cls._owned_residency is not residency:
+            return False
+        cls._owned_residency = None
+        timer = residency.timer
+        residency.timer = None
+        if timer is not None:
+            timer.cancel()
+        return True
+
+    @classmethod
+    def _remove_residency_for_instance_locked(
+        cls,
+        instance_id: str,
+    ) -> _OwnedResidency | None:
+        residency = cls._owned_residency
+        if residency is None or residency.instance_id != instance_id:
+            return None
+        cls._cancel_residency_locked(residency)
+        return residency
+
+    async def _unload_owned_instance_immediately(
+        self,
+        instance_id: str,
+    ) -> None:
+        with type(self)._owned_residency_lock:
+            type(self)._remove_residency_for_instance_locked(
+                instance_id
+            )
+        await self.unload_model(instance_id)
+
+    def _schedule_owned_residency(
+        self,
+        model: LMStudioModel,
+        instance_id: str,
+    ) -> _OwnedResidency:
+        if self.idle_timeout_seconds <= 0:
+            return _OwnedResidency(
+                gateway=self,
+                model=model,
+                instance_id=instance_id,
+                token=object(),
+                last_used=time.monotonic(),
+                generation=type(self)._owned_residency_generation,
+            )
+        last_used = time.monotonic()
+        residency = _OwnedResidency(
+            gateway=self,
+            model=model,
+            instance_id=instance_id,
+            token=object(),
+            last_used=last_used,
+            generation=type(self)._owned_residency_generation,
+        )
+        with type(self)._owned_residency_lock:
+            previous = type(self)._owned_residency
+            if previous is not None:
+                previous_timer = previous.timer
+                previous.timer = None
+                if previous_timer is not None:
+                    previous_timer.cancel()
+            type(self)._owned_residency_generation += 1
+            residency.generation = type(self)._owned_residency_generation
+            type(self)._owned_residency = residency
+            residency.token = object()
+            self._arm_residency_timer_locked(residency)
+        return residency
+
+    def _arm_residency_timer_locked(
+        self,
+        residency: _OwnedResidency,
+    ) -> None:
+        timer = threading.Timer(
+            self.idle_timeout_seconds,
+            self._idle_residency_expired,
+            args=(
+                residency.token,
+                residency.instance_id,
+                residency.last_used,
+                residency.generation,
+            ),
+        )
+        timer.daemon = True
+        residency.timer = timer
+        timer.start()
+
+    def _idle_residency_expired(
+        self,
+        token: object,
+        instance_id: str,
+        last_used: float,
+        generation: int,
+    ) -> None:
+        with type(self)._owned_residency_lock:
+            residency = type(self)._owned_residency
+            if (
+                residency is None
+                or residency.token is not token
+                or residency.instance_id != instance_id
+                or residency.last_used != last_used
+                or residency.generation != generation
+            ):
+                return
+        with type(self)._model_lease_state_lock:
+            active = type(self)._active_model_lease
+            if active is not None and active.active:
+                with type(self)._owned_residency_lock:
+                    current = type(self)._owned_residency
+                    if (
+                        current is residency
+                        and current.last_used == last_used
+                        and current.token is token
+                        and current.generation == generation
+                    ):
+                        self._arm_residency_timer_locked_with_delay(
+                            current,
+                            min(0.05, max(self.idle_timeout_seconds, 0.01)),
+                        )
+                return
+        if not type(self)._model_lease_lock.acquire(blocking=False):
+            with type(self)._owned_residency_lock:
+                current = type(self)._owned_residency
+                if (
+                    current is residency
+                    and current.last_used == last_used
+                    and current.token is token
+                    and current.generation == generation
+                ):
+                    self._arm_residency_timer_locked_with_delay(
+                        current,
+                        min(0.05, max(self.idle_timeout_seconds, 0.01)),
+                    )
+            return
+        try:
+            with type(self)._owned_residency_lock:
+                current = type(self)._owned_residency
+                if (
+                    current is None
+                    or current.token is not token
+                    or current.instance_id != instance_id
+                    or current.last_used != last_used
+                    or current.generation != generation
+                ):
+                    return
+                elapsed = time.monotonic() - current.last_used
+                if elapsed < self.idle_timeout_seconds:
+                    remaining = self.idle_timeout_seconds - elapsed
+                    self._arm_residency_timer_locked_with_delay(
+                        current,
+                        remaining,
+                    )
+                    return
+                type(self)._cancel_residency_locked(current)
+                gateway = current.gateway
+            try:
+                asyncio.run(gateway.unload_model(instance_id))
+            except BaseException:
+                pass
+        finally:
+            type(self)._model_lease_lock.release()
+
+    def _arm_residency_timer_locked_with_delay(
+        self,
+        residency: _OwnedResidency,
+        delay: float,
+    ) -> None:
+        old_timer = residency.timer
+        if old_timer is not None:
+            old_timer.cancel()
+        timer = threading.Timer(
+            max(delay, 0.001),
+            self._idle_residency_expired,
+            args=(
+                residency.token,
+                residency.instance_id,
+                residency.last_used,
+                residency.generation,
+            ),
+        )
+        timer.daemon = True
+        residency.timer = timer
+        timer.start()
+
+    def _reuse_owned_residency(self, model_key: str) -> LMStudioModel | None:
+        with type(self)._owned_residency_lock:
+            residency = type(self)._owned_residency
+            if residency is None or residency.model_key != model_key:
+                return None
+            timer = residency.timer
+            residency.timer = None
+            if timer is not None:
+                timer.cancel()
+            residency.last_used = time.monotonic()
+            type(self)._owned_residency_generation += 1
+            residency.token = object()
+            residency.generation = type(self)._owned_residency_generation
+            if self.idle_timeout_seconds > 0:
+                self._arm_residency_timer_locked(residency)
+            leased_model = residency.model.model_copy(
+                update={
+                    "loaded_instances": ({"id": residency.instance_id},),
+                }
+            )
+            return leased_model
+
+    async def _swap_owned_residency_before_load(
+        self,
+        requested_model: str,
+    ) -> None:
+        with type(self)._owned_residency_lock:
+            residency = type(self)._owned_residency
+            if residency is None or residency.model_key == requested_model:
+                return
+            type(self)._cancel_residency_locked(residency)
+        try:
+            await residency.gateway.unload_model(residency.instance_id)
+        except BaseException:
+            raise
+
+    async def _flush_owned_residency(self) -> None:
+        await self._acquire_model_lease_lock()
+        try:
+            with type(self)._owned_residency_lock:
+                residency = type(self)._owned_residency
+                if residency is None:
+                    return
+                type(self)._cancel_residency_locked(residency)
+            try:
+                await residency.gateway.unload_model(residency.instance_id)
+            except BaseException:
+                pass
+        finally:
+            type(self)._model_lease_lock.release()
 
     @staticmethod
     def _status_code(exc: BaseException) -> int | None:
@@ -258,15 +529,19 @@ class LMStudioGateway:
         return f"{self.base_url}{path}"
 
     async def close(self) -> None:
-        close = getattr(
-            self._client,
-            "aclose",
-            getattr(self._client, "close", None),
-        )
-        if close is not None:
-            result = close()
-            if hasattr(result, "__await__"):
-                await result
+        async with self._close_lock:
+            if not self._closed:
+                await self._flush_owned_residency()
+                close = getattr(
+                    self._client,
+                    "aclose",
+                    getattr(self._client, "close", None),
+                )
+                if close is not None:
+                    result = close()
+                    if hasattr(result, "__await__"):
+                        await result
+                self._closed = True
 
     async def system_one(
         self,
@@ -550,6 +825,16 @@ class LMStudioGateway:
         batch_state: _RoleBatchState | None = None
         batch_lifetime_token: object | None = None
         try:
+            reused = self._reuse_owned_residency(requested_model)
+            if reused is not None:
+                batch_state = _RoleBatchState(self, reused)
+                batch_token = self._role_batch_owner.set(batch_state)
+                batch_lifetime_token = object()
+                batch_state.begin(batch_lifetime_token, ancestry)
+                yield reused
+                return
+
+            await self._swap_owned_residency_before_load(requested_model)
             selected = next(
                 (
                     candidate
@@ -581,6 +866,11 @@ class LMStudioGateway:
                         "loaded_instances": ({"id": owned_instance_id},),
                     }
                 )
+                if self.idle_timeout_seconds > 0:
+                    self._schedule_owned_residency(
+                        leased_model,
+                        owned_instance_id,
+                    )
 
             batch_state = _RoleBatchState(self, leased_model)
             batch_token = self._role_batch_owner.set(batch_state)
@@ -597,7 +887,19 @@ class LMStudioGateway:
                 if batch_state is not None and batch_lifetime_token is not None:
                     batch_state.end(batch_lifetime_token)
                 if owned_instance_id is not None:
-                    await self.unload_model(owned_instance_id)
+                    with type(self)._owned_residency_lock:
+                        residency = type(self)._owned_residency
+                        resident = (
+                            residency is not None
+                            and residency.instance_id == owned_instance_id
+                        )
+                    if primary_error is not None or (
+                        self.idle_timeout_seconds <= 0
+                        or not resident
+                    ):
+                        await self._unload_owned_instance_immediately(
+                            owned_instance_id
+                        )
             except BaseException as unload_error:
                 if primary_error is None:
                     raise
@@ -664,6 +966,12 @@ class LMStudioGateway:
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
         try:
+            reused = self._reuse_owned_residency(requested_model)
+            if reused is not None:
+                yield reused
+                return
+
+            await self._swap_owned_residency_before_load(requested_model)
             selected = next(
                 (
                     candidate
@@ -697,6 +1005,11 @@ class LMStudioGateway:
                     "loaded_instances": ({"id": owned_instance_id},),
                 }
             )
+            if self.idle_timeout_seconds > 0:
+                self._schedule_owned_residency(
+                    leased_model,
+                    owned_instance_id,
+                )
             yield leased_model
         except BaseException as exc:
             primary_error = exc
@@ -704,7 +1017,19 @@ class LMStudioGateway:
         finally:
             try:
                 if owned_instance_id is not None:
-                    await self.unload_model(owned_instance_id)
+                    with type(self)._owned_residency_lock:
+                        residency = type(self)._owned_residency
+                        resident = (
+                            residency is not None
+                            and residency.instance_id == owned_instance_id
+                        )
+                    if primary_error is not None or (
+                        self.idle_timeout_seconds <= 0
+                        or not resident
+                    ):
+                        await self._unload_owned_instance_immediately(
+                            owned_instance_id
+                        )
             except BaseException as unload_error:
                 if primary_error is None:
                     raise
