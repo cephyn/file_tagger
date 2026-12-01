@@ -1685,6 +1685,93 @@ def test_production_tag_suggester_rejects_stale_snapshot_generation(
     assert runtime.wait_for_readiness_calls == []
 
 
+def test_production_tag_suggester_rejects_forged_snapshot_model_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "stale-model-identity.txt"
+    source.write_text("stale model identity", encoding="utf-8")
+
+    old_generation_profile = ModelProfile(
+        role="generation",
+        model="old-candidate",
+        digest="sha256:old-candidate",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    old_decision_profile = ModelProfile(
+        role="decision",
+        model="old-decision",
+        digest="sha256:old-decision",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    old_report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(old_generation_profile, old_decision_profile),
+        selected_models=RequiredModels(
+            embedding=None,
+            decision="old-decision",
+            generation="old-candidate",
+        ),
+    )
+    stale_snapshot = ReadinessSnapshot(
+        report=old_report,
+        provider="lmstudio",
+        provider_generation=7,
+        selection_generation=11,
+    )
+
+    class ForgedSnapshotRuntime:
+        session_factory = factory
+        readiness_snapshot = stale_snapshot
+        readiness = old_report
+        candidate_model = "new-candidate"
+        decision_model = "new-decision"
+        embedding_profile = None
+        active_provider = "lmstudio"
+        provider_generation = 7
+        lmstudio_selections_generation = 11
+        selected_models = RequiredModels(
+            embedding=None,
+            decision="new-decision",
+            generation="new-candidate",
+        )
+
+        def start_readiness(self) -> None:
+            raise AssertionError("stale snapshot identity must not be reused")
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            del timeout_seconds
+            raise AssertionError("stale snapshot identity must not wait or refresh")
+
+    runtime = ForgedSnapshotRuntime()
+    gateway = FakeGateway(["must-not-infer"])
+    cache = InMemoryTagRecommendationCache()
+
+    with pytest.raises(
+        ValueError,
+        match="stale|incomplete|identity",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=gateway,
+            cache=cache,
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert gateway.chat_calls == []
+    assert gateway.decision_calls == []
+
+
 def test_production_tag_suggester_ready_snapshot_does_not_wait(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

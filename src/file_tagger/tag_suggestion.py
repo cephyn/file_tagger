@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .domain.contracts import ModelProfile, TagDecision
+from .domain.readiness import RequiredModels
 from .infrastructure.app_paths import AppPaths
 from .infrastructure.database import (
     create_session_factory,
@@ -808,6 +809,12 @@ def _runtime_readiness_configuration(
             and snapshot_selection_generation != selection_generation
         ):
             return None
+        report_selected = getattr(report, "selected_models", None)
+        if report_selected is not None and not isinstance(
+            report_selected,
+            RequiredModels,
+        ):
+            return None
         candidate_profile = report.selected_profile("generation")
         decision_profile = report.selected_profile("decision")
         embedding_profile = report.selected_profile("embedding")
@@ -823,6 +830,88 @@ def _runtime_readiness_configuration(
             and not isinstance(embedding_profile, ModelProfile)
         ):
             return None
+
+        runtime_selected = getattr(
+            runtime,
+            "selected_models",
+            _MISSING_RUNTIME_VALUE,
+        )
+        if runtime_selected is not _MISSING_RUNTIME_VALUE:
+            if runtime_selected is None:
+                return None
+            if not isinstance(runtime_selected, RequiredModels):
+                return None
+            if report_selected is None:
+                return None
+            if runtime_selected.as_mapping() != report_selected.as_mapping():
+                return None
+
+        runtime_required = getattr(
+            runtime,
+            "required_models",
+            _MISSING_RUNTIME_VALUE,
+        )
+        if runtime_required is not _MISSING_RUNTIME_VALUE:
+            if runtime_required is None:
+                return None
+            if not isinstance(runtime_required, RequiredModels):
+                return None
+            if report_selected is None:
+                return None
+            if runtime_required.as_mapping() != report_selected.as_mapping():
+                return None
+
+        candidate_model = getattr(
+            runtime,
+            "candidate_model",
+            _MISSING_RUNTIME_VALUE,
+        )
+        if candidate_model is not _MISSING_RUNTIME_VALUE:
+            if (
+                not isinstance(candidate_model, str)
+                or not candidate_model.strip()
+                or candidate_profile.model != candidate_model
+            ):
+                return None
+
+        decision_model = getattr(
+            runtime,
+            "decision_model",
+            _MISSING_RUNTIME_VALUE,
+        )
+        if decision_model is not _MISSING_RUNTIME_VALUE:
+            if (
+                not isinstance(decision_model, str)
+                or not decision_model.strip()
+                or decision_profile.model != decision_model
+            ):
+                return None
+
+        runtime_embedding_profile = getattr(
+            runtime,
+            "embedding_profile",
+            _MISSING_RUNTIME_VALUE,
+        )
+        if runtime_embedding_profile is not _MISSING_RUNTIME_VALUE:
+            if runtime_embedding_profile is None:
+                if embedding_profile is not None:
+                    return None
+            elif (
+                not isinstance(runtime_embedding_profile, ModelProfile)
+                or embedding_profile is None
+                or runtime_embedding_profile.model != embedding_profile.model
+            ):
+                return None
+
+        if report_selected is not None:
+            if report_selected.generation != candidate_profile.model:
+                return None
+            if report_selected.decision != decision_profile.model:
+                return None
+            if report_selected.embedding != (
+                embedding_profile.model if embedding_profile is not None else None
+            ):
+                return None
         return (
             candidate_profile.model,
             decision_profile.model,
