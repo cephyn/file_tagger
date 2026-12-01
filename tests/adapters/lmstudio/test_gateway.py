@@ -103,6 +103,271 @@ def test_loopback_origin_and_catalog_parsing() -> None:
     assert models[0].loaded is True
 
 
+def test_native_catalog_normalizes_object_fields() -> None:
+    payload = {
+        "models": [
+            {
+                "type": "llm",
+                "key": "google/gemma-4-e4b",
+                "display_name": "Gemma 4 E4B",
+                "quantization": {"name": "Q4_K_M", "bits_per_weight": 4},
+                "capabilities": {
+                    "vision": True,
+                    "trained_for_tool_use": True,
+                    "reasoning": {"effort": "high"},
+                },
+                "loaded_instances": [],
+                "max_context_length": 131072,
+            },
+            {
+                "type": "embedding",
+                "key": "text-embedding-nomic-embed-text-v1.5",
+                "display_name": "Nomic Embed",
+                "quantization": {"name": "F16", "bits_per_weight": 16},
+                "capabilities": ["embedding"],
+                "loaded_instances": [{"id": "embedding-instance"}],
+                "max_context_length": 8192,
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=payload)
+
+    gateway = LMStudioGateway(
+        "http://localhost:1235/v1",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    models = asyncio.run(gateway.list_models())
+
+    assert tuple(model.key for model in models) == (
+        "google/gemma-4-e4b",
+        "text-embedding-nomic-embed-text-v1.5",
+    )
+    assert models[0].quantization == "Q4_K_M"
+    assert "vision" in models[0].capabilities
+
+
+def test_v1_base_url_is_saved_as_origin_for_requests() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/models"
+        return httpx.Response(200, json=CATALOG)
+
+    gateway = LMStudioGateway(
+        "http://127.0.0.1:1234/v1",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    assert gateway.base_url == "http://127.0.0.1:1234"
+    models = asyncio.run(gateway.list_models())
+    assert models[0].key == "llm-key"
+
+
+def test_catalog_falls_back_to_openai_v1_models() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(404, json={"error": "not found"})
+        assert request.url.path == "/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {
+                        "id": "openai-compatible-model",
+                        "object": "model",
+                        "owned_by": "organization-owner",
+                    }
+                ],
+            },
+        )
+
+    gateway = LMStudioGateway(
+        "http://127.0.0.1:1234/v1",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    models = asyncio.run(gateway.list_models())
+    assert len(models) == 1
+    assert models[0].key == "openai-compatible-model"
+    assert models[0].type == "llm"
+
+
+def test_catalog_falls_back_when_native_catalog_returns_500() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(500, json={"error": "server error"})
+        assert request.url.path == "/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {
+                        "id": "openai-compatible-model",
+                        "object": "model",
+                        "owned_by": "organization-owner",
+                    }
+                ],
+            },
+        )
+
+    gateway = LMStudioGateway(
+        "http://localhost:1235/v1",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    models = asyncio.run(gateway.list_models())
+    assert len(models) == 1
+    assert models[0].key == "openai-compatible-model"
+
+
+@pytest.mark.parametrize(
+    ("api_token", "expected_authorization"),
+    [
+        ("test-token", "Bearer test-token"),
+        (None, None),
+    ],
+)
+def test_load_model_posts_native_load_endpoint(
+    api_token: str | None,
+    expected_authorization: str | None,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["body"] = __import__("json").loads(request.content)
+        seen["authorization"] = request.headers.get("Authorization")
+        return httpx.Response(
+            200,
+            json={
+                "type": "llm",
+                "instance_id": "loaded-instance",
+                "status": "loaded",
+            },
+        )
+
+    gateway = LMStudioGateway(
+        "http://localhost:1235/v1",
+        api_token=api_token,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+
+    result = asyncio.run(
+        gateway.load_model(
+            "google/gemma-4-e4b",
+            context_length=8192,
+            flash_attention=True,
+        )
+    )
+
+    assert seen["path"] == "/api/v1/models/load"
+    assert seen["body"] == {
+        "model": "google/gemma-4-e4b",
+        "context_length": 8192,
+        "flash_attention": True,
+    }
+    assert seen["authorization"] == expected_authorization
+    assert result["status"] == "loaded"
+    assert result["instance_id"] == "loaded-instance"
+
+
+@pytest.mark.parametrize(
+    "response_payload",
+    [
+        {},
+        {"status": "loaded"},
+        {"status": "loaded", "instance_id": ""},
+        {"status": "loaded", "instance_id": "   "},
+        {"status": "loaded", "instance_id": 123},
+    ],
+)
+def test_load_model_rejects_missing_or_invalid_instance_id(
+    response_payload: dict[str, object],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=response_payload)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.load_model("llm-key"))
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_load_model_authentication_errors_are_translated(status_code: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(status_code, json={"error": "sensitive"})
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioAuthenticationError):
+        asyncio.run(gateway.load_model("llm-key"))
+
+
+def test_load_model_timeout_is_translated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        raise httpx.TimeoutException("slow server")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioTimeoutError):
+        asyncio.run(gateway.load_model("llm-key"))
+
+
+def test_load_model_connection_error_is_translated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.load_model("llm-key"))
+
+
+@pytest.mark.parametrize("status_code", [404, 500])
+def test_load_model_non_2xx_response_is_translated(status_code: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(status_code, json={"error": "sensitive"})
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    with pytest.raises(LMStudioUnavailableError):
+        asyncio.run(gateway.load_model("llm-key"))
+
+
 def test_model_lease_preserves_existing_ownership_without_load_or_unload() -> None:
     seen: list[str] = []
 
@@ -813,6 +1078,7 @@ def test_unload_model_non_2xx_response_is_translated() -> None:
     with pytest.raises(LMStudioUnavailableError):
         asyncio.run(gateway.unload_model("instance-a"))
 
+
 def test_optional_bearer_header_and_no_token_header() -> None:
     seen: list[httpx.Request] = []
 
@@ -959,7 +1225,9 @@ def test_chat_rejects_empty_output_and_streams_sse_chunks_in_order() -> None:
         )
 
     def stream_handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json=CATALOG)
+        assert request.url.path == "/v1/chat/completions"
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
@@ -985,6 +1253,184 @@ def test_chat_rejects_empty_output_and_streams_sse_chunks_in_order() -> None:
 
     chunks = asyncio.run(collect_chunks())
     assert chunks == ["Hello", " world"]
+
+
+class _FallbackStreamClient:
+    def __init__(self, requests: list[tuple[str, str]], stream_text: str) -> None:
+        self.requests = requests
+        self.stream_text = stream_text
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        del headers
+        path = httpx.URL(url).path
+        self.requests.append(("GET", path))
+        assert path == "/api/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        **CATALOG["models"][0],
+                        "loaded_instances": [],
+                    }
+                ]
+            },
+        )
+
+    async def post(
+        self,
+        url: str,
+        *,
+        json: object,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        del json, headers
+        path = httpx.URL(url).path
+        self.requests.append(("POST", path))
+        if path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "stream-instance"},
+            )
+        if path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                text=self.stream_text,
+            )
+        if path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "stream-instance"},
+            )
+        pytest.fail(f"unexpected request: {path}")
+
+
+def _stream_lifecycle_gateway(
+    stream_api: str,
+    stream_text: str,
+) -> tuple[LMStudioGateway, list[tuple[str, str]]]:
+    requests: list[tuple[str, str]] = []
+    if stream_api == "fallback":
+        return LMStudioGateway(
+            client=_FallbackStreamClient(requests, stream_text)
+        ), requests
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][0],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "stream-instance"},
+            )
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                text=stream_text,
+            )
+        if request.url.path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "stream-instance"},
+            )
+        pytest.fail(f"unexpected request: {request.url.path}")
+
+    return LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ), requests
+
+
+_STREAM_REQUESTS = [
+    ("GET", "/api/v1/models"),
+    ("POST", "/api/v1/models/load"),
+    ("POST", "/v1/chat/completions"),
+    ("POST", "/api/v1/models/unload"),
+]
+
+
+@pytest.mark.parametrize("stream_api", ["native", "fallback"])
+def test_chat_stream_unloads_only_after_full_consumption(stream_api: str) -> None:
+    gateway, requests = _stream_lifecycle_gateway(
+        stream_api,
+        (
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":" world"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ),
+    )
+
+    async def consume() -> list[str]:
+        return [
+            chunk
+            async for chunk in gateway.chat_stream(
+                "llm-key",
+                messages=[{"role": "user", "content": "Say hello"}],
+            )
+        ]
+
+    assert asyncio.run(consume()) == ["Hello", " world"]
+    assert requests == _STREAM_REQUESTS
+
+
+@pytest.mark.parametrize("stream_api", ["native", "fallback"])
+def test_chat_stream_unloads_when_consumer_closes_early(stream_api: str) -> None:
+    gateway, requests = _stream_lifecycle_gateway(
+        stream_api,
+        (
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":" world"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ),
+    )
+
+    async def consume_one_then_close() -> None:
+        stream = gateway.chat_stream(
+            "llm-key",
+            messages=[{"role": "user", "content": "Say hello"}],
+        )
+        assert await anext(stream) == "Hello"
+        assert requests == _STREAM_REQUESTS[:-1]
+        await stream.aclose()
+        assert requests == _STREAM_REQUESTS
+
+    asyncio.run(consume_one_then_close())
+
+
+@pytest.mark.parametrize("stream_api", ["native", "fallback"])
+def test_chat_stream_unloads_when_stream_parsing_fails(stream_api: str) -> None:
+    gateway, requests = _stream_lifecycle_gateway(
+        stream_api,
+        "data: not-json\n\n",
+    )
+
+    async def consume() -> None:
+        with pytest.raises(StructuredOutputError):
+            async for _ in gateway.chat_stream(
+                "llm-key",
+                messages=[{"role": "user", "content": "Say hello"}],
+            ):
+                pytest.fail("malformed stream event should not yield")
+
+    asyncio.run(consume())
+    assert requests == _STREAM_REQUESTS
 
 
 def test_embed_posts_batch_and_validates_vectors() -> None:
