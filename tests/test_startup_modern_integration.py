@@ -272,6 +272,135 @@ def test_modern_runtime_snapshot_is_invalidated_by_lmstudio_selection_change(
     assert runtime.readiness_snapshot is None
 
 
+def test_modern_runtime_deduplicates_retired_gateway_close_and_invalidates_snapshot(
+    tmp_path, monkeypatch
+) -> None:
+    del monkeypatch
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    close_calls: list[str] = []
+
+    class FakeGateway:
+        async def close(self) -> None:
+            assert runtime.readiness_snapshot is None
+            close_calls.append("closed")
+
+    gateway = FakeGateway()
+    report = ReadinessReport(ready=True, provider="lmstudio")
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+        runtime._readiness_snapshot = None
+        runtime._candidate_gateway = gateway
+        runtime._decision_gateway = gateway
+        runtime._generation_gateway = gateway
+        runtime._embedding_gateway = gateway
+
+    runtime._close_retired_gateways(
+        [
+            gateway,
+            gateway,
+            gateway,
+            gateway,
+        ]
+    )
+
+    assert close_calls == ["closed"]
+
+
+def test_provider_switch_closes_each_retired_gateway_before_readiness(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="lmstudio")
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    close_events: list[str] = []
+    snapshot_seen_during_close: list[bool] = []
+
+    class FakeGateway:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def close(self) -> None:
+            snapshot_seen_during_close.append(runtime.readiness_snapshot is None)
+            close_events.append(self.name)
+
+    shared = FakeGateway("shared")
+    other = FakeGateway("other")
+    runtime._candidate_gateway = shared
+    runtime._decision_gateway = shared
+    runtime._generation_gateway = shared
+    runtime._embedding_gateway = other
+    report = ReadinessReport(ready=True, provider="lmstudio")
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+
+    completion = Future()
+    readiness_events: list[str] = []
+
+    def start_readiness(on_complete=None):
+        del on_complete
+        readiness_events.append("started")
+        assert snapshot_seen_during_close == [True, True]
+        return completion
+
+    runtime.start_readiness = start_readiness
+    runtime.apply_provider("gemini")
+
+    assert close_events == ["shared", "other"]
+    assert readiness_events == ["started"]
+    assert runtime.readiness_snapshot is None
+
+
+def test_model_change_closes_gateways_before_readiness_transition(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    close_events: list[str] = []
+
+    class FakeGateway:
+        async def close(self) -> None:
+            assert runtime.readiness_snapshot is None
+            close_events.append("closed")
+
+    gateway = FakeGateway()
+    runtime._candidate_gateway = gateway
+    runtime._decision_gateway = gateway
+    runtime._generation_gateway = gateway
+    runtime._embedding_gateway = gateway
+    report = ReadinessReport(ready=True, provider="lmstudio")
+    with runtime._lock:
+        runtime._readiness_snapshot = ReadinessSnapshot(
+            report=report,
+            provider="lmstudio",
+            provider_generation=runtime._provider_generation,
+            selection_generation=runtime._lmstudio_selections_generation,
+        )
+
+    runtime.apply_model_selections(
+        {
+            "generation": "generation-b",
+            "decision": "decision-b",
+            "embedding": "embedding-b",
+        }
+    )
+
+    assert close_events == ["closed"]
+    assert runtime.readiness_snapshot is None
+    assert runtime.required_models is not None
+
+
 def test_modern_runtime_snapshot_property_returns_none_for_mismatched_generations(
     tmp_path, monkeypatch
 ) -> None:
@@ -333,8 +462,6 @@ def test_stale_readiness_exception_does_not_publish_for_newer_configuration(
     assert runtime._unavailable_reason is None
     assert runtime.readiness is report
     assert runtime.readiness_snapshot is None
-
-
 
 
 def test_modern_runtime_seeds_active_gemini_provider_and_key(
@@ -1733,6 +1860,72 @@ def test_readiness_thread_does_not_block_runtime_initialization(
 
     assert runtime is not None
     assert started == [True]
+
+
+def test_lmstudio_readiness_publishes_indexing_and_tagging_services(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    paths.ensure_directories()
+    upgrade_database(paths.database)
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(
+        paths,
+        create_session_factory(paths.database),
+        config=config,
+    )
+    selected = RequiredModels(
+        embedding="embedding-a",
+        decision="decision-a",
+        generation="generation-a",
+    )
+    report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(
+            ModelProfile(
+                role="embedding",
+                model="embedding-a",
+                digest="sha256:embedding-a",
+                context_length=8192,
+                dimensions=768,
+                capabilities=("embedding",),
+            ),
+            ModelProfile(
+                role="decision",
+                model="decision-a",
+                digest="sha256:decision-a",
+                context_length=8192,
+                capabilities=("systemone",),
+            ),
+            ModelProfile(
+                role="generation",
+                model="generation-a",
+                digest="sha256:generation-a",
+                context_length=8192,
+                capabilities=("completion",),
+            ),
+        ),
+        selected_models=selected,
+    )
+
+    async def ready(gateway, selections):
+        del gateway, selections
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", ready)
+
+    completed = runtime.start_readiness()
+
+    assert completed.result(timeout=5) is report
+    assert runtime.readiness is not None
+    assert runtime.readiness.ready is True
+    assert runtime.candidate_model == "generation-a"
+    assert runtime.decision_model == "decision-a"
+    assert runtime.embedding_gateway is not None
+    assert runtime.candidate_gateway is not None
+    assert runtime.decision_gateway is not None
+    assert runtime._indexing_service is not None
 
 
 def test_runtime_persists_model_selections_and_refreshes(

@@ -569,6 +569,23 @@ class ModernRuntime:
         thread.start()
         return completion
 
+    def _close_retired_gateways(self, gateways: Iterable[Any]) -> None:
+        seen: set[int] = set()
+        for gateway in gateways:
+            identity = id(gateway)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            close = getattr(gateway, "close", None)
+            if not callable(close):
+                continue
+            try:
+                result = close()
+                if hasattr(result, "__await__"):
+                    asyncio.run(result)
+            except Exception:
+                logger.debug("Closing a retired provider gateway failed.")
+
     def wait_for_readiness(
         self,
         timeout_seconds: float = 300.0,
@@ -745,21 +762,7 @@ class ModernRuntime:
 
         for session_id in retired_session_ids:
             self._close_retired_contextual_rag(session_id)
-
-        seen: set[int] = set()
-        for old_gateway in old_gateways:
-            identity = id(old_gateway)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            close = getattr(old_gateway, "close", None)
-            if callable(close):
-                try:
-                    result = close()
-                    if hasattr(result, "__await__"):
-                        asyncio.run(result)
-                except Exception:
-                    logger.debug("Closing a retired provider gateway failed.")
+        self._close_retired_gateways(old_gateways)
         return self.start_readiness()
 
     def apply_model_selections(
@@ -859,20 +862,7 @@ class ModernRuntime:
                 self._contextual_rag_condition.notify_all()
         for session_id in retired_session_ids:
             self._close_retired_contextual_rag(session_id)
-        seen: set[int] = set()
-        for old_gateway in old_gateways:
-            identity = id(old_gateway)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            close = getattr(old_gateway, "close", None)
-            if callable(close):
-                try:
-                    result = close()
-                    if hasattr(result, "__await__"):
-                        asyncio.run(result)
-                except Exception:
-                    logger.debug("Closing a retired model gateway failed.")
+        self._close_retired_gateways(old_gateways)
         completion = Future()
         completion.set_result(self._model_readiness)
         return completion

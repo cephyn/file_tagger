@@ -590,6 +590,34 @@ def test_accept_applies_models_before_starting_provider_readiness(qtbot) -> None
     assert [kind for kind, _value in applied] == ["models", "provider"]
 
 
+def test_accepting_provider_switch_preserves_transition_order(qtbot) -> None:
+    config = Config()
+    applied: list[tuple[str, dict[str, object]]] = []
+
+    def apply_provider(provider: str, **settings: object) -> None:
+        applied.append(("provider", {"provider": provider, **settings}))
+
+    def apply_models(models: dict[str, str | None]) -> None:
+        applied.append(("models", dict(models)))
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=apply_provider,
+        model_selection_applier=apply_models,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.provider_selector.setCurrentText("Gemini")
+    dialog.gemini_api_key.setText("fresh-gemini-key")
+
+    assert dialog.accept()
+    assert [kind for kind, _value in applied] == ["provider"]
+    assert applied[0][1]["provider"] == "gemini"
+    assert applied[0][1]["gemini_api_key"] == "fresh-gemini-key"
+    assert dialog.provider_selector.count() == 2
+
+
 def test_cancel_restores_models_before_restarting_provider_readiness(
     qtbot,
 ) -> None:
