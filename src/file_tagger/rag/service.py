@@ -1416,21 +1416,31 @@ async def _generate_answer_stream_async(
                             return_exceptions=True,
                         )
                 finally:
+                    cleanup_error: BaseException | None = None
                     for stream_object in (stream, iterator):
-                        close = getattr(stream_object, "aclose", None)
-                        if callable(close):
+                        close_methods = (
+                            getattr(stream_object, "aclose", None),
+                            getattr(stream_object, "close", None),
+                        )
+                        for close in close_methods:
+                            if not callable(close):
+                                continue
                             try:
                                 closed = close()
                                 if inspect.isawaitable(closed):
                                     await closed
                             except BaseException as close_error:
                                 if primary_error is None:
-                                    raise
-                                primary_error.add_note(
-                                    "RAG answer stream cleanup failed: "
-                                    f"{type(close_error).__name__}: "
-                                    f"{close_error}"
-                                )
+                                    if cleanup_error is None:
+                                        cleanup_error = close_error
+                                else:
+                                    primary_error.add_note(
+                                        "RAG answer stream cleanup failed: "
+                                        f"{type(close_error).__name__}: "
+                                        f"{close_error}"
+                                    )
+                    if primary_error is None and cleanup_error is not None:
+                        raise cleanup_error
         except GenerationContextRejectedError:
             if len(bounded) <= 1 or retries >= max_context_retries:
                 raise

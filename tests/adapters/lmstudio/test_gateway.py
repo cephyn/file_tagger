@@ -772,6 +772,55 @@ def test_model_lease_serializes_across_gateway_instances(
     assert max_active_leases == 1
 
 
+def test_model_lease_inactive_marker_does_not_block_unrelated_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+    stale_marker_ready = asyncio.Event()
+    release_stale_marker = asyncio.Event()
+    independent_entered = asyncio.Event()
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        return {"status": "loaded", "instance_id": f"{model_key}-owned"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def child_with_inherited_marker() -> None:
+        stale_marker_ready.set()
+        await release_stale_marker.wait()
+        async with gateway.model_lease("llm-key"):
+            independent_entered.set()
+
+    async def exercise() -> None:
+        async with gateway.model_lease("llm-key"):
+            child = asyncio.create_task(child_with_inherited_marker())
+            await stale_marker_ready.wait()
+
+        async with gateway.model_lease("llm-key"):
+            release_stale_marker.set()
+            await asyncio.sleep(0.05)
+            assert independent_entered.is_set() is False
+
+        await asyncio.wait_for(child, timeout=0.2)
+
+    asyncio.run(exercise())
+    assert independent_entered.is_set()
+
+
 def test_model_lease_rejects_same_task_nesting_and_unwinds_outer_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -857,7 +906,7 @@ def test_model_lease_rejects_child_task_nesting_and_unloads_outer_instance(
     assert seen == ["load:llm-key", "unload:owned-instance"]
 
 
-def test_model_lease_rejects_child_nesting_during_later_parent_lease(
+def test_model_lease_allows_inactive_child_marker_during_later_parent_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = LMStudioModel(
@@ -890,7 +939,7 @@ def test_model_lease_rejects_child_nesting_during_later_parent_lease(
     async def child_lease(release: asyncio.Event) -> None:
         await release.wait()
         async with gateway.model_lease("llm-key"):
-            pytest.fail("stale child lease marker should remain active")
+            pass
 
     async def exercise() -> None:
         release_child = asyncio.Event()
@@ -899,12 +948,12 @@ def test_model_lease_rejects_child_nesting_during_later_parent_lease(
 
         async with gateway.model_lease("llm-key"):
             release_child.set()
-            with pytest.raises(RuntimeError, match="nested leases"):
-                await child
+            await asyncio.sleep(0)
+        await asyncio.wait_for(child, timeout=0.2)
 
-    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+    asyncio.run(exercise())
 
-    assert lease_count == 2
+    assert lease_count == 3
 
 
 def test_model_lease_rejects_fresh_task_with_active_inherited_marker(
@@ -979,7 +1028,7 @@ def test_model_lease_rejects_fresh_task_advancing_active_leased_stream(
     asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
 
 
-def test_model_lease_rejects_grandchild_inherited_marker_during_later_parent_lease(
+def test_model_lease_allows_inactive_grandchild_marker_during_later_parent_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = LMStudioModel(key="llm-key", display_name="LLM", type="llm")
@@ -1002,7 +1051,7 @@ def test_model_lease_rejects_grandchild_inherited_marker_during_later_parent_lea
     async def grandchild_lease(release: asyncio.Event) -> None:
         await release.wait()
         async with gateway.model_lease("llm-key"):
-            pytest.fail("stale grandchild marker should be rejected")
+            pass
 
     async def child_task(release: asyncio.Event) -> None:
         child = asyncio.create_task(grandchild_lease(release))
@@ -1016,10 +1065,10 @@ def test_model_lease_rejects_grandchild_inherited_marker_during_later_parent_lea
 
         async with gateway.model_lease("llm-key"):
             release.set()
-            with pytest.raises(RuntimeError, match="nested leases"):
-                await child
+            await asyncio.sleep(0)
+        await asyncio.wait_for(child, timeout=0.2)
 
-    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+    asyncio.run(exercise())
 
 
 def test_model_lease_propagates_unload_failure_without_primary_error(

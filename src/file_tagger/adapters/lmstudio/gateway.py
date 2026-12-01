@@ -455,11 +455,6 @@ class LMStudioGateway:
             nested = (
                 inherited_state is not None and inherited_state.active
             ) or (
-                inherited_state is not None
-                and not inherited_state.active
-                and active_state is not None
-                and active_state.active
-            ) or (
                 active_state is not None
                 and active_state.active
                 and active_state.includes(ancestry)
@@ -477,7 +472,7 @@ class LMStudioGateway:
         with self._model_lease_state_lock:
             lease_state.begin(lease_token, ancestry)
             self._active_model_lease = lease_state
-        self._model_lease_owner.set(lease_state)
+        owner_token = self._model_lease_owner.set(lease_state)
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
         try:
@@ -535,6 +530,10 @@ class LMStudioGateway:
                     if self._active_model_lease is lease_state:
                         self._active_model_lease = None
                     lease_state.end(lease_token)
+                if lease_state.owner_task is asyncio.current_task():
+                    self._model_lease_owner.reset(owner_token)
+                else:
+                    self._model_lease_owner.set(None)
                 self._model_lease_lock.release()
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:

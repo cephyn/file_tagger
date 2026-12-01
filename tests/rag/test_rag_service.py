@@ -2478,6 +2478,59 @@ def test_rag_stream_close_closes_upstream_iterator_after_first_fragment() -> Non
     asyncio.run(run())
 
 
+def test_rag_stream_aclose_failure_still_closes_upstream_iterator() -> None:
+    evidence = _evidence()
+    iterator_closed = False
+
+    class Stream:
+        def __aiter__(self):
+            return Iterator()
+
+        async def aclose(self) -> None:
+            raise RuntimeError("stream close failed")
+
+    class Iterator:
+        emitted = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            if not self.emitted:
+                self.emitted = True
+                return "partial"
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal iterator_closed
+            iterator_closed = True
+
+    class StreamingGateway:
+        def chat_stream(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> Stream:
+            del model, messages, schema, keep_alive
+            return Stream()
+
+    async def run() -> None:
+        service = RagService(gateway=StreamingGateway())
+        public_stream = service.answer_question_stream_async(
+            "Find suitable encounters",
+            evidence,
+        )
+        assert await anext(public_stream) == "partial"
+        with pytest.raises(RuntimeError, match="stream close failed"):
+            await anext(public_stream)
+
+    asyncio.run(run())
+    assert iterator_closed is True
+
+
 def test_rag_stream_cancellation_closes_upstream_iterator_and_awaits_anext() -> None:
     evidence = _evidence()
 
