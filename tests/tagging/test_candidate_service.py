@@ -641,6 +641,29 @@ def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
     assert result.decisions[1].is_new is True
 
 
+def test_generation_prompt_contains_the_full_existing_tag_catalog() -> None:
+    search = FakeSearch([])
+    gateway = FakeGateway(["Adventure", "new tag"])
+    cache = InMemoryTagRecommendationCache()
+
+    recommend_tags(
+        "A fantasy adventure.",
+        file_hash="catalog-prompt",
+        extraction_version="docling-v1",
+        search=search,
+        gateway=gateway,
+        cache=cache,
+        existing_tags=("Adventure", "Shadowdark", "Treasure Table"),
+        max_candidates=4,
+        confirmation_threshold=0.7,
+    )
+
+    prompt = gateway.chat_calls[0]["messages"][1]["content"]
+    assert "Adventure" in prompt
+    assert "Shadowdark" in prompt
+    assert "Treasure Table" in prompt
+
+
 def test_recommendations_are_cache_hits_without_repeating_model_requests() -> None:
     search = FakeSearch(["Research"])
     gateway = FakeGateway(["invoice"])

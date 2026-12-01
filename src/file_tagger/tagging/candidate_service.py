@@ -421,6 +421,7 @@ async def recommend_tags_async(
                         model=candidate_model,
                         limit=available_for_generation,
                         existing=bounded_existing,
+                        catalog=existing_tags,
                     )
             else:
                 generated = await _generate_candidates(
@@ -429,6 +430,7 @@ async def recommend_tags_async(
                     model=candidate_model,
                     limit=available_for_generation,
                     existing=bounded_existing,
+                    catalog=existing_tags,
                 )
 
         candidates, generated_keys = _merge_candidates(
@@ -895,9 +897,21 @@ async def _generate_candidates(
     model: str,
     limit: int,
     existing: Sequence[str],
+    catalog: Sequence[str] = (),
 ) -> tuple[str, ...]:
     schema = CandidateEnvelope.model_json_schema()
-    exclusions = ", ".join(existing) if existing else "none"
+    catalog_names: list[str] = []
+    catalog_seen: set[str] = set()
+    for value in catalog:
+        normalized = _display_tag(value)
+        if normalized is None:
+            continue
+        key = _tag_key(normalized)
+        if key in catalog_seen:
+            continue
+        catalog_seen.add(key)
+        catalog_names.append(normalized)
+    catalog_text = ", ".join(catalog_names) if catalog_names else "none"
     try:
         raw = await gateway.chat(
             model,
@@ -906,16 +920,15 @@ async def _generate_candidates(
                     "role": "system",
                     "content": (
                         "Generate concise, reusable file tags. Return JSON only. "
-                        "Do not repeat existing tags and do not invent facts unsupported "
-                        "by the document."
+                        "Prefer relevant existing catalog tags and generate only useful "
+                        "new tags. Do not invent facts unsupported by the document."
                     ),
                 },
                 {
                     "role": "user",
                     "content": (
-                        f"Generate no more than {limit} new tag candidates for this "
-                        f"document state. Exclude these existing tags exactly or by case: "
-                        f"{exclusions}.\n\n{document_state}"
+                        f"Generate no more than {limit} tag candidates for this document "
+                        f"state. Existing tag catalog: {catalog_text}.\n\n{document_state}"
                     ),
                 },
             ),
@@ -935,6 +948,7 @@ async def _generate_candidates(
             model=model,
             limit=limit,
             existing=existing,
+            catalog=catalog,
         )
         right = await _generate_candidates(
             gateway,
@@ -942,6 +956,7 @@ async def _generate_candidates(
             model=model,
             limit=limit,
             existing=existing,
+            catalog=catalog,
         )
         merged: list[str] = []
         seen = {_tag_key(tag) for tag in existing}
@@ -962,7 +977,7 @@ async def _generate_candidates(
     except (TypeError, ValueError) as exc:
         raise ValueError("Tag candidate generation returned invalid structured data.") from exc
     generated: list[str] = []
-    seen = {_tag_key(item) for item in existing}
+    seen: set[str] = set()
     for candidate in envelope.candidates:
         normalized = _display_tag(candidate)
         if normalized is None:
