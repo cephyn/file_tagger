@@ -115,6 +115,7 @@ def recommend_tags(
     force_refresh: bool = False,
     existing_tags: Sequence[str] = (),
     cost_confirmed: bool = False,
+    lmstudio_embedding_role_batch: bool = False,
 ) -> CachedTagRecommendations:
     return _run_sync(
         recommend_tags_async(
@@ -142,6 +143,7 @@ def recommend_tags(
             force_refresh=force_refresh,
             existing_tags=existing_tags,
             cost_confirmed=cost_confirmed,
+            lmstudio_embedding_role_batch=lmstudio_embedding_role_batch,
         )
     )
 
@@ -172,6 +174,7 @@ async def recommend_tags_async(
     force_refresh: bool = False,
     existing_tags: Sequence[str] = (),
     cost_confirmed: bool = False,
+    lmstudio_embedding_role_batch: bool = False,
 ) -> CachedTagRecommendations:
     _validate_request(
         document_state=document_state,
@@ -271,12 +274,49 @@ async def recommend_tags_async(
                 provider="gemini",
             )
             raise CloudCostConfirmationRequiredError(estimate)
+        lmstudio_embedding_batch = (
+            lmstudio_embedding_role_batch
+            or (
+                getattr(selected_embedding_gateway, "provider", None)
+                == "lmstudio"
+                and callable(
+                    getattr(selected_embedding_gateway, "role_batch", None)
+                )
+            )
+        )
+        if (
+            lmstudio_embedding_batch
+            and cache is not None
+            and not force_refresh
+        ):
+            cached = cache.lookup(
+                file_hash,
+                file_id=file_id,
+                file_path=file_path,
+                document_state_digest=document_state_digest,
+                extraction_version=extraction_version,
+                candidate_model_digest=resolved_candidate_digest,
+                decision_model_digest=resolved_decision_digest,
+                candidate_set_digest=None,
+                max_candidates=max_candidates,
+                confirmation_threshold=confirmation_threshold,
+            )
+            if cached is not None:
+                refreshed = _refresh_cached_spelling(
+                    cached,
+                    early_existing,
+                    _existing_tag_spelling(early_existing),
+                )
+                if refreshed != cached:
+                    cache.store(refreshed)
+                return refreshed
         resolved_query_embedding = query_embedding
         if resolved_query_embedding is None and embedding_profile is not None:
             resolved_query_embedding = await _embed_document_query(
                 selected_embedding_gateway,
                 document_state,
                 embedding_profile,
+                lmstudio_role_batch=lmstudio_embedding_batch,
             )
         existing = _semantic_existing_tags(
             search,
@@ -414,6 +454,7 @@ class CandidateService:
         semantic_limit: int = DEFAULT_SEMANTIC_RESULT_LIMIT,
         confirmation_threshold: float = DEFAULT_CONFIRMATION_THRESHOLD,
         existing_tags: Sequence[str] = (),
+        lmstudio_embedding_role_batch: bool = False,
     ) -> None:
         self._search = search
         self._gateway = gateway
@@ -428,6 +469,7 @@ class CandidateService:
         self._semantic_limit = semantic_limit
         self._confirmation_threshold = confirmation_threshold
         self._existing_tags = tuple(existing_tags)
+        self._lmstudio_embedding_role_batch = lmstudio_embedding_role_batch
 
     def recommend(
         self,
@@ -451,6 +493,7 @@ class CandidateService:
             "semantic_limit": self._semantic_limit,
             "confirmation_threshold": self._confirmation_threshold,
             "existing_tags": self._existing_tags,
+            "lmstudio_embedding_role_batch": self._lmstudio_embedding_role_batch,
         }
         defaults.update(kwargs)
         return recommend_tags(
@@ -482,6 +525,7 @@ class CandidateService:
             "semantic_limit": self._semantic_limit,
             "confirmation_threshold": self._confirmation_threshold,
             "existing_tags": self._existing_tags,
+            "lmstudio_embedding_role_batch": self._lmstudio_embedding_role_batch,
         }
         defaults.update(kwargs)
         return recommend_tags_async(
@@ -519,12 +563,29 @@ async def _embed_document_query(
     gateway: CandidateGateway,
     document_state: str,
     profile: ModelProfile,
+    *,
+    lmstudio_role_batch: bool = False,
 ) -> tuple[float, ...]:
     if profile.role != "embedding" or profile.dimensions is None:
         raise ValueError("Semantic tag search requires an embedding model profile.")
     embed = getattr(gateway, "embed", None)
     if not callable(embed):
         raise ValueError("The configured gateway cannot embed tag search queries.")
+
+    if lmstudio_role_batch:
+        role_batch = getattr(gateway, "role_batch", None)
+        if callable(role_batch):
+            async with role_batch(profile.model):
+                await embed(
+                    profile.model,
+                    "File Tagger LM Studio embedding readiness probe.",
+                    dimensions=profile.dimensions,
+                )
+                return await _embed_document_state_text(
+                    embed,
+                    document_state,
+                    profile,
+                )
 
     return await _embed_document_state_text(
         embed,

@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -2172,6 +2174,159 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     )
 
     assert result.decisions == cached.decisions
+    assert embedding_gateway.embed_calls == 0
+    assert candidate_gateway.chat_calls == []
+    assert candidate_gateway.decision_calls == []
+
+
+def test_lmstudio_embedding_role_batch_covers_readiness_and_document_embedding() -> None:
+    class LMStudioEmbeddingGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.embed_texts: list[str] = []
+            self.batch_events: list[tuple[str, str]] = []
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            self.batch_events.append(("enter", model))
+            yield SimpleNamespace(key=model)
+            self.batch_events.append(("exit", model))
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            *,
+            dimensions: int | None = None,
+            truncate: bool | None = None,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, dimensions, truncate
+            self.embed_texts.append(text)
+            return (tuple(0.1 for _ in range(768)),)
+
+    profile = ModelProfile(
+        role="embedding",
+        model="embedding-key",
+        digest="sha256:embedding",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+    embedding_gateway = LMStudioEmbeddingGateway()
+    candidate_gateway = FakeGateway(["research"])
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-batch-miss",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="decision-digest",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=candidate_gateway,
+            decision_gateway=candidate_gateway,
+            embedding_gateway=embedding_gateway,
+            embedding_profile=profile,
+            embedding_model_digest=profile.digest,
+        )
+    )
+
+    assert result.decisions
+    assert embedding_gateway.batch_events == [
+        ("enter", "embedding-key"),
+        ("exit", "embedding-key"),
+    ]
+    assert embedding_gateway.embed_texts == [
+        "File Tagger LM Studio embedding readiness probe.",
+        "document state",
+    ]
+
+
+def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
+    class LMStudioEmbeddingGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+            self.batch_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="embedding-key")
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            *,
+            dimensions: int | None = None,
+            truncate: bool | None = None,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, dimensions, truncate
+            self.embed_calls += 1
+            return (tuple(0.1 for _ in range(768)),)
+
+    profile = ModelProfile(
+        role="embedding",
+        model="embedding-key",
+        digest="sha256:embedding",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+    embedding_gateway = LMStudioEmbeddingGateway()
+    candidate_gateway = FakeGateway(["unused"])
+    cache = InMemoryTagRecommendationCache()
+    cached = CachedTagRecommendations(
+        file_hash="lmstudio-cache-hit",
+        document_state_digest=hashlib.sha256(
+            b"document state"
+        ).hexdigest(),
+        extraction_version="tag-v1",
+        candidate_model_digest="candidate-digest",
+        decision_model_digest="decision-digest",
+        candidate_set_digest="catalog-digest",
+        max_candidates=24,
+        confirmation_threshold=0.7,
+        decisions=(
+            TagDecision(
+                tag="cached",
+                decision="accept",
+                confidence=0.9,
+            ),
+        ),
+    )
+    cache.store(cached)
+    search = FakeSearch([])
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-cache-hit",
+            extraction_version="tag-v1",
+            search=search,
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="decision-digest",
+            cache=cache,
+            gateway=candidate_gateway,
+            decision_gateway=candidate_gateway,
+            embedding_gateway=embedding_gateway,
+            embedding_profile=profile,
+            embedding_model_digest=profile.digest,
+        )
+    )
+
+    assert result.decisions == cached.decisions
+    assert search.calls == []
+    assert embedding_gateway.batch_calls == 0
     assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []

@@ -438,6 +438,12 @@ class TagSuggester:
                         "The Gemini embedding gateway is unavailable."
                     )
                 provider = _runtime_provider(self.modern_runtime)
+                lmstudio_embedding_role_batch = (
+                    _lmstudio_embedding_role_batch(
+                        selected_embedding_gateway,
+                        provider,
+                    )
+                )
                 if provider == "gemini":
                     if (
                         selected_candidate_gateway is None
@@ -473,6 +479,9 @@ class TagSuggester:
                     cache=selected_cache,
                     candidate_model=candidate_model,
                     decision_model=decision_model,
+                    lmstudio_embedding_role_batch=(
+                        lmstudio_embedding_role_batch
+                    ),
                 )
             result = service.recommend(
                 document_state,
@@ -731,6 +740,17 @@ def _runtime_provider(runtime: Any | None) -> str | None:
     if candidate_model == "gemini-4-hydrogen":
         return "gemini"
     return None
+
+
+def _lmstudio_embedding_role_batch(
+    gateway: Any | None,
+    provider: str | None,
+) -> bool:
+    return (
+        provider == "lmstudio"
+        and getattr(gateway, "provider", None) == "lmstudio"
+        and callable(getattr(gateway, "role_batch", None))
+    )
 
 
 def _runtime_embedding_profile(runtime: Any | None) -> ModelProfile | None:
