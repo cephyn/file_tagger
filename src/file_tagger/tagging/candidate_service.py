@@ -242,20 +242,12 @@ async def recommend_tags_async(
             model=candidate_model,
             digest=candidate_model_digest,
         )
-        if lmstudio_decision_role_batch:
-            resolved_decision_digest = (
-                decision_model_digest.strip()
-                if decision_model_digest is not None
-                and decision_model_digest.strip()
-                else None
-            )
-        else:
-            resolved_decision_digest = await _model_digest(
-                selected_decision_gateway,
-                role="decision",
-                model=decision_model,
-                digest=decision_model_digest,
-            )
+        resolved_decision_digest = await _model_digest(
+            selected_decision_gateway,
+            role="decision",
+            model=decision_model,
+            digest=decision_model_digest,
+        )
         early_existing = tuple(
             dict.fromkeys(
                 existing_tag
@@ -455,12 +447,6 @@ async def recommend_tags_async(
         if lmstudio_decision_batch:
             role_batch = getattr(selected_decision_gateway, "role_batch")
             async with role_batch(decision_model):
-                resolved_decision_digest = await _model_digest(
-                    selected_decision_gateway,
-                    role="decision",
-                    model=decision_model,
-                    digest=decision_model_digest,
-                )
                 decision_result = await decide_tags_async(
                     document_state,
                     candidates,

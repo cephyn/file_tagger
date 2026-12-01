@@ -3081,6 +3081,271 @@ def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
     assert gateway.decision_calls == 0
 
 
+def test_lmstudio_omitted_decision_digest_resolves_before_cache_lookup() -> None:
+    class LMStudioCacheGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.profile_calls: list[tuple[str, str]] = []
+            self.batch_calls = 0
+            self.chat_calls = 0
+            self.decision_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="lmstudio-key")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            self.profile_calls.append((role, model))
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=(
+                    "candidate-digest"
+                    if role == "generation"
+                    else "decision-digest"
+                ),
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            self.chat_calls += 1
+            return json.dumps({"candidates": []})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state, questions
+            self.decision_calls += 1
+            return SimpleNamespace(answers={})
+
+    gateway = LMStudioCacheGateway()
+    cache = InMemoryTagRecommendationCache()
+    document_digest = hashlib.sha256(b"document state").hexdigest()
+    cached = CachedTagRecommendations(
+        file_hash="lmstudio-omitted-decision-digest",
+        document_state_digest=document_digest,
+        extraction_version="tag-v1",
+        candidate_model_digest="candidate-digest",
+        decision_model_digest="decision-digest",
+        candidate_set_digest=_candidate_set_digest(()),
+        max_candidates=24,
+        confirmation_threshold=0.7,
+        decisions=(
+            TagDecision(
+                tag="cached",
+                decision="accept",
+                confidence=0.9,
+            ),
+        ),
+    )
+    cache.store(cached)
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-omitted-decision-digest",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest=None,
+            decision_model_digest=None,
+            cache=cache,
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert result.decisions == cached.decisions
+    assert gateway.profile_calls == [
+        ("generation", "candidate-key"),
+        ("decision", "decision-key"),
+    ]
+    assert gateway.batch_calls == 0
+    assert gateway.chat_calls == 0
+    assert gateway.decision_calls == 0
+
+
+def test_lmstudio_mismatched_decision_digest_does_not_reuse_cache() -> None:
+    class MismatchedLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.profile_calls: list[tuple[str, str]] = []
+            self.batch_calls = 0
+            self.chat_calls = 0
+            self.decision_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="lmstudio-key")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            self.profile_calls.append((role, model))
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=(
+                    "candidate-digest"
+                    if role == "generation"
+                    else "current-decision-digest"
+                ),
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            self.chat_calls += 1
+            return json.dumps({"candidates": ["research"]})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state
+            self.decision_calls += 1
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    gateway = MismatchedLMStudioGateway()
+    cache = InMemoryTagRecommendationCache()
+    document_digest = hashlib.sha256(b"document state").hexdigest()
+    cache.store(
+        CachedTagRecommendations(
+            file_hash="lmstudio-mismatched-decision-digest",
+            document_state_digest=document_digest,
+            extraction_version="tag-v1",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="stale-decision-digest",
+            candidate_set_digest=_candidate_set_digest(()),
+            max_candidates=24,
+            confirmation_threshold=0.7,
+            decisions=(
+                TagDecision(
+                    tag="cached",
+                    decision="accept",
+                    confidence=0.9,
+                ),
+            ),
+        )
+    )
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-mismatched-decision-digest",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest=None,
+            decision_model_digest="stale-decision-digest",
+            cache=cache,
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert "research" in {item.tag for item in result.decisions}
+    assert gateway.profile_calls == [
+        ("generation", "candidate-key"),
+        ("decision", "decision-key"),
+    ]
+    assert gateway.chat_calls == 1
+    assert gateway.decision_calls == 1
+
+
+def test_lmstudio_unknown_decision_digest_does_not_reuse_cache() -> None:
+    class UnknownLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.batch_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="lmstudio-key")
+
+    gateway = UnknownLMStudioGateway()
+    cache = InMemoryTagRecommendationCache()
+    cache.store(
+        CachedTagRecommendations(
+            file_hash="lmstudio-unknown-decision-digest",
+            document_state_digest=hashlib.sha256(b"document state").hexdigest(),
+            extraction_version="tag-v1",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="stale-decision-digest",
+            candidate_set_digest=_candidate_set_digest(()),
+            max_candidates=24,
+            confirmation_threshold=0.7,
+            decisions=(
+                TagDecision(
+                    tag="cached",
+                    decision="accept",
+                    confidence=0.9,
+                ),
+            ),
+        )
+    )
+
+    with pytest.raises(ValueError, match="A decision model digest is required"):
+        asyncio.run(
+            recommend_tags_async(
+                "document state",
+                file_hash="lmstudio-unknown-decision-digest",
+                extraction_version="tag-v1",
+                search=FakeSearch([]),
+                candidate_model="candidate-key",
+                decision_model="decision-key",
+                candidate_model_digest="candidate-digest",
+                decision_model_digest=None,
+                cache=cache,
+                gateway=UnknownLMStudioGateway(),
+                decision_gateway=gateway,
+            )
+        )
+
+    assert gateway.batch_calls == 0
+
+
 def test_lmstudio_cache_identity_changes_when_generation_profile_digest_changes() -> None:
     class ModelSpecificLMStudioGateway:
         provider = "lmstudio"
