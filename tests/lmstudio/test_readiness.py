@@ -85,11 +85,13 @@ class FakeGateway:
         catalog: tuple[LMStudioModel, ...] = CATALOG,
         embedding_dimensions: int | None = 768,
         embedding_vector: tuple[float, ...] | None = None,
+        embedding_dimensions_by_model: dict[str, int | None] | None = None,
     ) -> None:
         self.unavailable = unavailable
         self.catalog = catalog
         self.embedding_dimensions = embedding_dimensions
         self.embedding_vector = embedding_vector
+        self.embedding_dimensions_by_model = embedding_dimensions_by_model or {}
         self.embed_calls: list[tuple[str, int | None]] = []
         self.load_calls: list[str] = []
 
@@ -131,6 +133,11 @@ class FakeGateway:
     ):
         del text, truncate
         self.embed_calls.append((model, dimensions))
+        if model in self.embedding_dimensions_by_model:
+            model_dimensions = self.embedding_dimensions_by_model[model]
+            if model_dimensions is None:
+                return ((0.1,),)
+            return (tuple([0.1] * model_dimensions),)
         if self.embedding_vector is not None:
             return (self.embedding_vector,)
         if self.embedding_dimensions is None:
@@ -344,6 +351,31 @@ def test_saved_embedding_choice_is_preserved_without_runtime_fallback() -> None:
     assert report.selected_models is not None
     assert report.selected_models.embedding == "embedding-a"
     assert gateway.embed_calls == [("embedding-a", 768)]
+
+
+def test_successful_embedding_fallback_discards_prior_embedding_failures() -> None:
+    gateway = FakeGateway(
+        embedding_dimensions=768,
+        embedding_dimensions_by_model={
+            "embedding-a": 1024,
+            "embedding-b": 768,
+        },
+    )
+    report = asyncio.run(
+        LMStudioReadinessService(gateway).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert report.ready is True
+    assert report.selected_models is not None
+    assert report.selected_models.embedding == "embedding-b"
+    assert report.errors == ()
+    assert report.instructions == ()
 
 
 def test_malformed_embedding_vectors_are_not_probed_at_catalog_readiness() -> None:

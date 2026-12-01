@@ -1,12 +1,25 @@
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLineEdit
+from concurrent.futures import Future
 
-from file_tagger.domain.contracts import LMStudioReadiness
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QMessageBox, QLineEdit
+
+from file_tagger.adapters.lmstudio.gateway import LMStudioGateway
+from file_tagger.adapters.lmstudio.models import LMStudioModel
+from file_tagger.domain.contracts import GeminiReadiness, LMStudioReadiness
 from file_tagger.domain.readiness import (
     LocalModelChoice,
     ReadinessReport,
+    RequiredModels,
 )
 from file_tagger.ui.ai_provider_settings import AIProviderSettingsDialog
+
+
+def patch_lmstudio_catalog(monkeypatch, catalog: tuple[LMStudioModel, ...]) -> None:
+    async def fake_list_models(self) -> tuple[LMStudioModel, ...]:
+        del self
+        return catalog
+
+    monkeypatch.setattr(LMStudioGateway, "list_models", fake_list_models)
 
 
 def lmstudio_report(*, ready: bool = True) -> ReadinessReport:
@@ -44,6 +57,11 @@ def lmstudio_report(*, ready: bool = True) -> ReadinessReport:
             base_url="http://127.0.0.1:1234",
         ),
         available_models=choices,
+        selected_models=RequiredModels(
+            generation="llm-key",
+            decision="decision-key",
+            embedding="embedding-key",
+        ),
     )
 
 
@@ -51,6 +69,12 @@ class Config:
     provider = "lmstudio"
     lmstudio_base_url = "http://127.0.0.1:1234"
     lmstudio_api_token = "stored-token"
+    lmstudio_models = {
+        "generation": "llm-key",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+    gemini_api_key = None
 
     def get_ai_provider(self) -> str:
         return self.provider
@@ -72,10 +96,19 @@ class Config:
         self.lmstudio_api_token = token
 
     def set_lmstudio_models(self, models) -> None:
-        del models
+        self.lmstudio_models = dict(models)
+
+    def get_lmstudio_models(self) -> dict[str, str | None]:
+        return dict(self.lmstudio_models)
 
     def get_gemini_api_key(self) -> str | None:
-        return None
+        return self.gemini_api_key
+
+    def set_gemini_api_key(self, key: str | None) -> None:
+        self.gemini_api_key = key
+
+    def clear_gemini_api_key(self) -> None:
+        self.gemini_api_key = None
 
 
 def test_provider_selector_and_role_labels(qtbot) -> None:
@@ -113,6 +146,9 @@ def test_missing_decision_catalog_disables_only_decision(qtbot) -> None:
     )
     assert dialog.model_selectors["generation"].isEnabled()
     assert dialog.model_selectors["embedding"].isEnabled()
+    assert "Decision: No compatible installed model" in (
+        dialog.lmstudio_refresh_detail.text()
+    )
 
 
 def test_unloaded_decision_shows_manual_load_instruction(qtbot) -> None:
@@ -123,7 +159,20 @@ def test_unloaded_decision_shows_manual_load_instruction(qtbot) -> None:
     assert "decision-key" in dialog.instructions.text()
 
 
-def test_lmstudio_token_is_masked_and_clear_removes_it(qtbot) -> None:
+def test_lmstudio_url_validation_updates_live(qtbot) -> None:
+    dialog = AIProviderSettingsDialog(lmstudio_report())
+    qtbot.addWidget(dialog)
+
+    assert dialog.ok_button.isEnabled()
+
+    dialog.lmstudio_base_url.setText("not a valid URL")
+    assert not dialog.ok_button.isEnabled()
+
+    dialog.lmstudio_base_url.setText("http://localhost:1234")
+    assert dialog.ok_button.isEnabled()
+
+
+def test_lmstudio_token_masking_cancel_and_accept_semantics(qtbot) -> None:
     config = Config()
     dialog = AIProviderSettingsDialog(
         lmstudio_report(),
@@ -139,5 +188,1072 @@ def test_lmstudio_token_is_masked_and_clear_removes_it(qtbot) -> None:
         dialog.clear_lmstudio_token_button,
         Qt.MouseButton.LeftButton,
     )
-    assert config.lmstudio_api_token is None
+    assert config.lmstudio_api_token == "stored-token"
     assert dialog.lmstudio_token_status.text() == "Not configured"
+
+    dialog.cancel_button.click()
+
+    assert config.lmstudio_api_token == "stored-token"
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+    )
+    qtbot.addWidget(dialog)
+    qtbot.mouseClick(
+        dialog.clear_lmstudio_token_button,
+        Qt.MouseButton.LeftButton,
+    )
+    dialog.accept()
+
+    assert config.lmstudio_api_token is None
+
+
+class DeferredRefreshProvider:
+    def __init__(self) -> None:
+        self.future: Future[ReadinessReport] = Future()
+
+    def __call__(self) -> Future[ReadinessReport]:
+        return self.future
+
+    def complete(self, report: ReadinessReport) -> None:
+        self.future.set_result(report)
+
+
+class FailingRefreshProvider:
+    def __init__(self) -> None:
+        self.future: Future[ReadinessReport] = Future()
+
+    def __call__(self) -> Future[ReadinessReport]:
+        return self.future
+
+    def fail(self, error: Exception) -> None:
+        self.future.set_exception(error)
+
+
+class MultiDeferredRefreshProvider:
+    def __init__(self) -> None:
+        self.futures: list[Future[ReadinessReport]] = []
+
+    def __call__(self) -> Future[ReadinessReport]:
+        future: Future[ReadinessReport] = Future()
+        self.futures.append(future)
+        return future
+
+    def complete(self, index: int, report: ReadinessReport) -> None:
+        self.futures[index].set_result(report)
+
+
+def test_gemini_refresh_applies_unsaved_key_before_readiness(qtbot) -> None:
+    refresh_future: Future[ReadinessReport] = Future()
+    applied: dict[str, object] = {}
+
+    class ProviderWithApplier:
+        def apply_provider(self, provider: str, **settings: object) -> Future[ReadinessReport]:
+            applied["provider"] = provider
+            applied.update(settings)
+            return refresh_future
+
+        def start_readiness(self) -> ReadinessReport:
+            raise AssertionError("start_readiness should be replaced by the applier Future")
+
+    provider = ProviderWithApplier()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=provider,
+        provider_applier=provider.apply_provider,
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("Gemini")
+    dialog.gemini_api_key.setText("  fresh-gemini-key  ")
+
+    dialog.refresh()
+
+    assert applied == {
+        "provider": "gemini",
+        "gemini_api_key": "fresh-gemini-key",
+        "persist": False,
+        "clear_gemini_key": False,
+    }
+    assert dialog.gemini_readiness_status.text() == "Checking Gemini..."
+    assert dialog.refresh_button.text() == "Refreshing..."
+
+    refresh_future.set_result(
+        lmstudio_report().model_copy(
+            update={
+                "provider": "gemini",
+                "gemini": GeminiReadiness(
+                    available=True,
+                    key_configured=True,
+                ),
+            }
+        )
+    )
+    qtbot.wait(100)
+
+    assert dialog.gemini_readiness_status.text() == "Ready"
+
+
+def test_lmstudio_refresh_polls_draft_url_without_applying_provider(
+    qtbot,
+    monkeypatch,
+) -> None:
+    applied: dict[str, object] = {}
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        provider_applier=lambda provider, **settings: applied.update(
+            {"provider": provider, **settings}
+        ),
+    )
+    qtbot.addWidget(dialog)
+    dialog.lmstudio_base_url.setText("http://localhost:2345")
+    dialog.lmstudio_api_token.setText("  fresh-lmstudio-token  ")
+
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        timeout=5000,
+    )
+
+    assert applied == {}
+    assert dialog.lmstudio_status.text() == "Available"
+
+
+def test_refresh_passes_clear_flags_without_persisting(qtbot, monkeypatch) -> None:
+    gemini_refresh_future: Future[ReadinessReport] = Future()
+    applied: list[dict[str, object]] = []
+
+    class ProviderWithApplier:
+        def apply_provider(
+            self,
+            provider: str,
+            **settings: object,
+        ) -> Future[ReadinessReport]:
+            applied.append({"provider": provider, **settings})
+            return gemini_refresh_future
+
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+
+    provider = ProviderWithApplier()
+    config = Config()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        refresh_provider=provider,
+        provider_applier=provider.apply_provider,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.clear_lmstudio_token_button.click()
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        timeout=5000,
+    )
+    assert applied == []
+
+    dialog.provider_selector.setCurrentText("Gemini")
+    dialog.clear_gemini_key_button.click()
+    dialog.refresh()
+    assert applied[-1]["provider"] == "gemini"
+    assert applied[-1]["persist"] is False
+    assert applied[-1]["clear_gemini_key"] is True
+
+    assert config.provider == "lmstudio"
+    assert config.lmstudio_api_token == "stored-token"
+    assert config.gemini_api_key is None
+
+
+def test_cancel_after_refresh_does_not_persist_draft_credentials(
+    qtbot,
+    monkeypatch,
+) -> None:
+    applied: list[dict[str, object]] = []
+
+    class ProviderWithApplier:
+        def apply_provider(
+            self,
+            provider: str,
+            **settings: object,
+        ) -> Future[ReadinessReport]:
+            applied.append({"provider": provider, **settings})
+            return Future()
+
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+
+    provider = ProviderWithApplier()
+    config = Config()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        refresh_provider=provider,
+        provider_applier=provider.apply_provider,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.lmstudio_base_url.setText("http://localhost:2345")
+    dialog.lmstudio_api_token.setText("draft-lmstudio-token")
+    dialog.refresh()
+    dialog.cancel_button.click()
+
+    assert applied[-1]["provider"] == "lmstudio"
+    assert applied[-1]["lmstudio_base_url"] == "http://127.0.0.1:1234"
+    assert applied[-1]["lmstudio_api_token"] == "stored-token"
+    assert config.provider == "lmstudio"
+    assert config.gemini_api_key is None
+    assert config.lmstudio_base_url == "http://127.0.0.1:1234"
+    assert config.lmstudio_api_token == "stored-token"
+
+
+def test_pending_cancel_invalidates_future_timer_and_refresh_state(qtbot) -> None:
+    refresh_future: Future[ReadinessReport] = Future()
+
+    class CatalogExecutor:
+        def submit(self, function, *args):
+            del function, args
+            return refresh_future
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=lambda: refresh_future,
+    )
+    dialog._lmstudio_catalog_executor = CatalogExecutor()
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    old_generation = dialog._refresh_generation
+
+    assert dialog._refresh_future is refresh_future
+    assert dialog._refresh_timer.isActive()
+    assert dialog._refreshing
+
+    dialog.cancel_button.click()
+
+    assert dialog._refresh_generation > old_generation
+    assert dialog._refresh_future is None
+    assert dialog._refresh_future_generation == 0
+    assert not dialog._refresh_timer.isActive()
+    assert dialog._refresh_origin_provider is None
+    assert not dialog._refreshing
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.cancel_button.isEnabled()
+
+    refresh_future.set_result(lmstudio_report())
+    qtbot.wait(100)
+
+    assert dialog.lmstudio_status.text() != "Checking LM Studio..."
+
+
+def test_cancel_restores_lmstudio_model_snapshot(qtbot) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "stored-generation",
+        "decision": "stored-decision",
+        "embedding": "stored-embedding",
+    }
+    model_applies: list[dict[str, str | None]] = []
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        model_selection_applier=model_applies.append,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
+    dialog.reject()
+
+    assert model_applies[-1] == config.lmstudio_models
+
+
+def test_accept_applies_models_before_starting_provider_readiness(qtbot) -> None:
+    config = Config()
+    applied: list[tuple[str, object]] = []
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: applied.append(
+            ("provider", (provider, settings))
+        ),
+        model_selection_applier=lambda models: applied.append(
+            ("models", dict(models))
+        ),
+    )
+    qtbot.addWidget(dialog)
+
+    assert dialog.accept()
+
+    assert [kind for kind, _value in applied] == ["models", "provider"]
+
+
+def test_cancel_restores_models_before_restarting_provider_readiness(
+    qtbot,
+) -> None:
+    config = Config()
+    applied: list[tuple[str, object]] = []
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: applied.append(
+            ("provider", (provider, settings))
+        ),
+        model_selection_applier=lambda models: applied.append(
+            ("models", dict(models))
+        ),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.reject()
+
+    assert [kind for kind, _value in applied][-2:] == ["models", "provider"]
+
+
+def test_failed_model_application_rolls_back_provider_and_models(
+    qtbot,
+    monkeypatch,
+) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "llm-key",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+    provider_applies: list[dict[str, object]] = []
+    model_applies: list[dict[str, str | None]] = []
+    warnings: list[tuple[object, str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args: warnings.append((args[0], args[1], args[2])),
+    )
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+
+    def apply_provider(provider: str, **settings: object) -> None:
+        provider_applies.append({"provider": provider, **settings})
+
+    def apply_models(models: dict[str, str | None]) -> None:
+        model_applies.append(dict(models))
+        if models["generation"] == "draft-generation":
+            raise RuntimeError("model application failed")
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=apply_provider,
+        model_selection_applier=apply_models,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
+
+    assert dialog.accept() is False
+
+    assert dialog.isVisible()
+    assert warnings[-1][1:] == (
+        "LM Studio Models",
+        "Could not apply the selected models: model application failed",
+    )
+    assert provider_applies[-1]["provider"] == "lmstudio"
+    assert provider_applies[-1]["lmstudio_base_url"] == "http://127.0.0.1:1234"
+    assert provider_applies[-1]["lmstudio_api_token"] == "stored-token"
+    assert model_applies[-1] == {
+        "generation": "llm-key",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+    assert config.lmstudio_models["generation"] == "llm-key"
+
+
+def test_gemini_refresh_cancel_restores_old_provider_settings(qtbot) -> None:
+    refresh_future: Future[ReadinessReport] = Future()
+    applied: list[dict[str, object]] = []
+
+    class ProviderWithApplier:
+        def apply_provider(
+            self,
+            provider: str,
+            **settings: object,
+        ) -> Future[ReadinessReport]:
+            applied.append({"provider": provider, **settings})
+            return refresh_future
+
+    provider = ProviderWithApplier()
+    config = Config()
+    config.provider = "lmstudio"
+    config.lmstudio_base_url = "http://127.0.0.1:1234"
+    config.lmstudio_api_token = "stored-lmstudio-token"
+    config.gemini_api_key = "stored-gemini-key"
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        refresh_provider=provider,
+        provider_applier=provider.apply_provider,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.provider_selector.setCurrentText("Gemini")
+    dialog.gemini_api_key.setText("draft-gemini-key")
+    dialog.refresh()
+    dialog.cancel_button.click()
+
+    assert applied[-1] == {
+        "provider": "lmstudio",
+        "lmstudio_base_url": "http://127.0.0.1:1234",
+        "lmstudio_api_token": "stored-lmstudio-token",
+        "gemini_api_key": "stored-gemini-key",
+        "persist": False,
+        "clear_lmstudio_token": False,
+        "clear_gemini_key": False,
+    }
+    assert config.provider == "lmstudio"
+    assert config.lmstudio_base_url == "http://127.0.0.1:1234"
+    assert config.lmstudio_api_token == "stored-lmstudio-token"
+    assert config.gemini_api_key == "stored-gemini-key"
+
+
+def test_lmstudio_refresh_polls_catalog_without_full_runtime_readiness(
+    qtbot,
+    monkeypatch,
+) -> None:
+    catalog = (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+            loaded_instances=[{"id": "llm-instance"}],
+        ),
+        LMStudioModel(
+            key="decision-key",
+            display_name="Decision",
+            type="decision",
+            max_context_length=64_000,
+            loaded_instances=[],
+        ),
+        LMStudioModel(
+            key="embedding-key",
+            display_name="Embedding",
+            type="embedding",
+            max_context_length=8_192,
+            loaded_instances=[],
+        ),
+    )
+
+    async def fake_list_models(self) -> tuple[LMStudioModel, ...]:
+        del self
+        return catalog
+
+    monkeypatch.setattr(LMStudioGateway, "list_models", fake_list_models)
+    provider_applies: list[dict[str, object]] = []
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=object(),
+        provider_applier=lambda provider, **settings: provider_applies.append(
+            {"provider": provider, **settings}
+        ),
+    )
+    qtbot.addWidget(dialog)
+    dialog.lmstudio_base_url.setText("http://localhost:1235/v1")
+
+    dialog.refresh()
+
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
+        timeout=5000,
+    )
+
+    assert provider_applies == []
+    assert dialog.lmstudio_status.text() == "Available"
+    assert dialog.lmstudio_catalog_status.text() == "3 compatible model choices"
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Inference: llm-key\n"
+        "Decision: decision-key\n"
+        "Embedding: embedding-key"
+    )
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.lmstudio_refresh_progress.isHidden()
+
+
+def test_lmstudio_refresh_pending_and_success_states(
+    qtbot,
+    monkeypatch,
+) -> None:
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+        LMStudioModel(
+            key="decision-key",
+            display_name="Decision",
+            type="decision",
+            max_context_length=64_000,
+        ),
+        LMStudioModel(
+            key="embedding-key",
+            display_name="Embedding",
+            type="embedding",
+            max_context_length=8_192,
+        ),
+    ))
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+
+    assert dialog.refresh_button.text() == "Refreshing..."
+    assert dialog.lmstudio_status.text() == "Checking LM Studio..."
+    assert dialog.lmstudio_catalog_status.text() == "Checking catalog..."
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Connecting to http://127.0.0.1:1234, "
+        "loading catalog, probing compatible models..."
+    )
+    assert dialog.lmstudio_refresh_progress.isVisibleTo(dialog)
+    assert dialog.lmstudio_refresh_progress.maximum() == 0
+    assert not dialog.refresh_button.isEnabled()
+    assert not dialog.ok_button.isEnabled()
+    assert not dialog.cancel_button.isHidden()
+    assert all(
+        not selector.isEnabled()
+        for selector in dialog.model_selectors.values()
+    )
+
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
+        timeout=5000,
+    )
+
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.ok_button.isEnabled()
+    assert dialog.lmstudio_status.text() == "Available"
+    assert dialog.lmstudio_catalog_status.text() == "3 compatible model choices"
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Inference: llm-key\n"
+        "Decision: decision-key\n"
+        "Embedding: embedding-key"
+    )
+    assert dialog.lmstudio_refresh_progress.isHidden()
+    assert all(
+        selector.isEnabled()
+        for selector in dialog.model_selectors.values()
+    )
+
+
+def test_lmstudio_refresh_exception_clears_stale_success_state(
+    qtbot,
+    monkeypatch,
+) -> None:
+    async def fake_list_models(self) -> tuple[LMStudioModel, ...]:
+        del self
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(LMStudioGateway, "list_models", fake_list_models)
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_status.text() == "Unavailable",
+        timeout=5000,
+    )
+
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.ok_button.isEnabled()
+    assert dialog.lmstudio_status.text() == "Unavailable"
+    assert dialog.lmstudio_catalog_status.text() == "0 compatible model choices"
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Refresh failed: connection refused"
+    )
+    assert "LM Studio" in dialog.instructions.text()
+    assert "connection refused" in dialog.instructions.text()
+    assert "http://127.0.0.1:1234" in dialog.instructions.text()
+    assert dialog.lmstudio_refresh_progress.isHidden()
+    assert all(
+        not selector.isEnabled()
+        for selector in dialog.model_selectors.values()
+    )
+
+
+def test_lmstudio_refresh_empty_catalog_is_visible(qtbot, monkeypatch) -> None:
+    patch_lmstudio_catalog(monkeypatch, ())
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "0 compatible model choices",
+        timeout=5000,
+    )
+
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.lmstudio_status.text() == "Available"
+    assert dialog.lmstudio_catalog_status.text() == "0 compatible model choices"
+
+
+def test_gemini_refresh_does_not_use_lmstudio_pending_ui(qtbot) -> None:
+    provider = DeferredRefreshProvider()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=provider,
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("Gemini")
+
+    dialog.refresh()
+
+    assert dialog.refresh_button.text() == "Refreshing..."
+    assert not dialog.refresh_button.isEnabled()
+    assert not dialog.ok_button.isEnabled()
+    assert dialog.lmstudio_status.text() == "Available"
+    assert dialog.lmstudio_catalog_status.text() == "3 compatible model choices"
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Inference: llm-key\n"
+        "Decision: decision-key\n"
+        "Embedding: embedding-key"
+    )
+    assert dialog.lmstudio_refresh_progress.isHidden()
+
+    gemini_report = lmstudio_report().model_copy(
+        update={
+            "provider": "gemini",
+            "gemini": GeminiReadiness(
+                available=True,
+                key_configured=True,
+            ),
+        }
+    )
+    provider.complete(gemini_report)
+    qtbot.wait(100)
+
+    assert dialog.provider_selector.currentText() == "Gemini"
+    assert dialog.gemini_readiness_status.text() == "Ready"
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.ok_button.isEnabled()
+
+
+def test_switching_back_to_lmstudio_during_pending_refresh_keeps_save_disabled(
+    qtbot,
+) -> None:
+    provider = DeferredRefreshProvider()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=provider,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    dialog.provider_selector.setCurrentText("Gemini")
+    assert dialog.ok_button.isEnabled()
+
+    dialog.provider_selector.setCurrentText("LM Studio")
+    assert dialog.ok_button.isEnabled()
+
+
+def test_gemini_refresh_failure_restores_controls_and_readiness(qtbot) -> None:
+    provider = FailingRefreshProvider()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=provider,
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("Gemini")
+
+    dialog.refresh()
+    assert dialog.refresh_button.text() == "Refreshing..."
+    assert not dialog.refresh_button.isEnabled()
+    assert not dialog.ok_button.isEnabled()
+
+    provider.fail(RuntimeError("connection refused"))
+    qtbot.wait(100)
+
+    assert dialog.gemini_readiness_status.text() == "Not ready"
+    assert dialog.gemini_readiness_detail.text() == (
+        "Refresh failed: connection refused"
+    )
+    assert "Gemini" in dialog.instructions.text()
+    assert "connection refused" in dialog.instructions.text()
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.ok_button.isEnabled()
+    assert dialog.lmstudio_refresh_progress.isHidden()
+
+
+def test_stale_gemini_future_cannot_overwrite_newer_refresh(qtbot) -> None:
+    provider = MultiDeferredRefreshProvider()
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        refresh_provider=provider,
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("Gemini")
+
+    dialog.refresh()
+    assert len(provider.futures) == 1
+
+    dialog.provider_selector.setCurrentText("LM Studio")
+    dialog.provider_selector.setCurrentText("Gemini")
+    dialog.refresh()
+    assert len(provider.futures) == 2
+
+    gemini_ready = lmstudio_report().model_copy(
+        update={
+            "provider": "gemini",
+            "gemini": GeminiReadiness(
+                available=True,
+                key_configured=True,
+            ),
+        }
+    )
+    provider.complete(0, gemini_ready)
+    qtbot.wait(100)
+    assert dialog.gemini_readiness_status.text() == "Checking Gemini..."
+
+    provider.complete(1, gemini_ready)
+    qtbot.wait(100)
+    assert dialog.gemini_readiness_status.text() == "Ready"
+
+
+def test_late_lmstudio_success_preserves_gemini_selection(
+    qtbot,
+    monkeypatch,
+) -> None:
+    catalog_future: Future[ReadinessReport] = Future()
+
+    class CatalogExecutor:
+        def submit(self, function, *args):
+            del function, args
+            return catalog_future
+
+    patch_lmstudio_catalog(monkeypatch, ())
+    gemini_ready = lmstudio_report().model_copy(
+        update={
+            "provider": "gemini",
+            "gemini": GeminiReadiness(
+                available=True,
+                key_configured=True,
+            ),
+        }
+    )
+    dialog = AIProviderSettingsDialog(
+        gemini_ready,
+    )
+    dialog._lmstudio_catalog_executor = CatalogExecutor()
+    qtbot.addWidget(dialog)
+
+    dialog.provider_selector.setCurrentText("LM Studio")
+    dialog.refresh()
+    dialog.provider_selector.setCurrentText("Gemini")
+    catalog_future.set_result(lmstudio_report())
+    qtbot.wait(100)
+
+    assert dialog.provider_selector.currentText() == "Gemini"
+    assert dialog.gemini_readiness_status.text() == "Ready"
+    assert dialog.gemini_readiness_detail.text() == ""
+    assert dialog.gemini_key_status.text() == "Configured"
+
+
+def test_late_lmstudio_failure_restores_refresh_controls(
+    qtbot,
+    monkeypatch,
+) -> None:
+    catalog_future: Future[ReadinessReport] = Future()
+
+    class CatalogExecutor:
+        def submit(self, function, *args):
+            del function, args
+            return catalog_future
+
+    patch_lmstudio_catalog(monkeypatch, ())
+    gemini_ready = lmstudio_report().model_copy(
+        update={
+            "provider": "gemini",
+            "gemini": GeminiReadiness(
+                available=True,
+                key_configured=True,
+            ),
+        }
+    )
+    dialog = AIProviderSettingsDialog(
+        gemini_ready,
+    )
+    dialog._lmstudio_catalog_executor = CatalogExecutor()
+    qtbot.addWidget(dialog)
+
+    dialog.provider_selector.setCurrentText("LM Studio")
+    dialog.refresh()
+    dialog.provider_selector.setCurrentText("Gemini")
+    catalog_future.set_exception(RuntimeError("connection refused"))
+    qtbot.wait(100)
+
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.lmstudio_refresh_progress.isHidden()
+    assert dialog.gemini_readiness_status.text() == "Ready"
+    assert dialog.gemini_readiness_detail.text() == ""
+    assert "LM Studio refresh failed" not in dialog.instructions.text()
+
+
+def test_lmstudio_refresh_without_provider_polls_catalog_and_restores_save(
+    qtbot,
+    monkeypatch,
+) -> None:
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+    dialog = AIProviderSettingsDialog(lmstudio_report())
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        timeout=5000,
+    )
+
+    assert dialog.refresh_button.text() == "Refresh"
+    assert dialog.refresh_button.isEnabled()
+    assert dialog.ok_button.isEnabled()
+    assert dialog.lmstudio_status.text() == "Available"
+    assert "llm-key" in dialog.installed_models.text()
+
+    dialog.lmstudio_base_url.setText("not a valid URL")
+    dialog.refresh()
+
+    assert not dialog.ok_button.isEnabled()
+
+
+def test_lmstudio_catalog_failure_displays_error_and_clears_choices(
+    qtbot,
+    monkeypatch,
+) -> None:
+    async def fake_list_models(self) -> tuple[LMStudioModel, ...]:
+        del self
+        raise RuntimeError("LM Studio server is unreachable.")
+
+    monkeypatch.setattr(LMStudioGateway, "list_models", fake_list_models)
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.refresh()
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_status.text() == "Unavailable",
+        timeout=5000,
+    )
+
+    assert dialog.lmstudio_status.text() == "Unavailable"
+    assert dialog.lmstudio_catalog_status.text() == "0 compatible model choices"
+    assert "LM Studio server is unreachable" in dialog.lmstudio_refresh_detail.text()
+    assert "http://127.0.0.1:1234" in dialog.instructions.text()
+    for model in ("llm-key", "embedding-key", "decision-key"):
+        assert model not in dialog.installed_models.text()
+    assert all(
+        selector.currentText() == "No compatible installed model"
+        for selector in dialog.model_selectors.values()
+    )
+
+
+def test_switching_away_from_pending_lmstudio_refresh_restores_runtime_snapshot(
+    qtbot,
+    monkeypatch,
+) -> None:
+    catalog_future: Future[ReadinessReport] = Future()
+
+    class CatalogExecutor:
+        def submit(self, function, *args):
+            del function, args
+            return catalog_future
+
+    config = Config()
+    provider_applies: list[dict[str, object]] = []
+    model_applies: list[dict[str, str | None]] = []
+
+    def apply_provider(provider: str, **settings: object) -> None:
+        provider_applies.append({"provider": provider, **settings})
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        refresh_provider=DeferredRefreshProvider(),
+        provider_applier=apply_provider,
+        model_selection_applier=model_applies.append,
+    )
+    dialog._lmstudio_catalog_executor = CatalogExecutor()
+    qtbot.addWidget(dialog)
+
+    dialog.lmstudio_base_url.setText("http://localhost:2345")
+    dialog.lmstudio_api_token.setText("draft-token")
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
+    dialog.refresh()
+    old_generation = dialog._refresh_generation
+
+    dialog.provider_selector.setCurrentText("Gemini")
+
+    assert dialog._refresh_generation > old_generation
+    assert dialog._refresh_future is None
+    assert not dialog._refresh_timer.isActive()
+    assert not dialog._refreshing
+    assert dialog.provider_selector.currentText() == "Gemini"
+    assert provider_applies[-1]["provider"] == "lmstudio"
+    assert provider_applies[-1]["lmstudio_base_url"] == "http://127.0.0.1:1234"
+    assert provider_applies[-1]["lmstudio_api_token"] == "stored-token"
+    assert model_applies[-1] == config.lmstudio_models
+    assert dialog.lmstudio_base_url.text() == "http://127.0.0.1:1234"
+    assert dialog.lmstudio_api_token.text() == ""
+    assert dialog.model_selectors["generation"].currentText() == "llm-key"
+
+
+def test_restore_model_selection_ui_handles_none_model(qtbot) -> None:
+    dialog = AIProviderSettingsDialog(lmstudio_report())
+    qtbot.addWidget(dialog)
+
+    dialog._restore_model_selection_ui(
+        {
+            "generation": None,
+            "decision": "decision-key",
+            "embedding": None,
+        }
+    )
+
+    for role in ("generation", "embedding"):
+        selector = dialog.model_selectors[role]
+        assert selector.currentText() == "No compatible installed model"
+        assert not selector.isEnabled()
+        assert selector.count() == 1
+    assert dialog.model_selectors["decision"].currentText() == "decision-key"
+
+
+def test_accept_pending_refresh_succeeds_without_rollback(
+    qtbot,
+    monkeypatch,
+) -> None:
+    patch_lmstudio_catalog(monkeypatch, (
+        LMStudioModel(
+            key="llm-key",
+            display_name="LLM",
+            type="llm",
+            max_context_length=32_768,
+        ),
+    ))
+    config = Config()
+    model_applies: list[dict[str, str | None]] = []
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        model_selection_applier=model_applies.append,
+    )
+    qtbot.addWidget(dialog)
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
+    dialog.refresh()
+    old_generation = dialog._refresh_generation
+
+    assert dialog.accept()
+
+    assert dialog._refresh_generation > old_generation
+    assert dialog._refresh_future is None
+    assert dialog._refresh_future_generation == 0
+    assert not dialog._refresh_timer.isActive()
+    assert dialog._refresh_origin_provider is None
+    assert dialog._runtime_draft_snapshot is None
+    assert not dialog._refreshing
+    assert config.lmstudio_models["inference"] == "draft-generation"
+
+
+def test_failed_accept_pending_refresh_cancels_and_rolls_back(
+    qtbot,
+    monkeypatch,
+) -> None:
+    config = Config()
+    model_applies: list[dict[str, str | None]] = []
+    warnings: list[tuple[object, str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args: warnings.append((args[0], args[1], args[2])),
+    )
+
+    def apply_models(models: dict[str, str | None]) -> None:
+        model_applies.append(dict(models))
+        if models["generation"] == "draft-generation":
+            raise RuntimeError("model application failed")
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        model_selection_applier=apply_models,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
+    dialog.refresh()
+    old_generation = dialog._refresh_generation
+
+    assert not dialog.accept()
+
+    assert warnings[-1][1:] == (
+        "LM Studio Models",
+        "Could not apply the selected models: model application failed",
+    )
+    assert dialog._refresh_generation > old_generation
+    assert dialog._refresh_future is None
+    assert not dialog._refresh_timer.isActive()
+    assert dialog._refresh_origin_provider is None
+    assert dialog._runtime_draft_snapshot is None
+    assert dialog.isVisible()
+    assert model_applies[-1] == config.lmstudio_models

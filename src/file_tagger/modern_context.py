@@ -675,17 +675,61 @@ class ModernRuntime:
             )
         else:
             self._save_model_overrides(updated)
+        old_gateways: list[Any] = []
+        retired_session_ids: list[str] = []
         with self._lock:
+            old_gateways.extend(
+                gateway
+                for gateway in (
+                    self._candidate_gateway,
+                    self._decision_gateway,
+                    self._generation_gateway,
+                    self._embedding_gateway,
+                )
+                if gateway is not None
+            )
             self._provider_generation += 1
             self._model_overrides = updated
             self.required_models = selected
-            if selected is not None and self._model_readiness is not None:
-                self._model_readiness = self._model_readiness.model_copy(
-                    update={"selected_models": selected}
-                )
+            # Model changes invalidate catalog-backed profiles and every
+            # service/gateway derived from the old selection. Readiness is
+            # intentionally started only by the provider/application Save.
+            self._model_readiness = None
             self._indexing_service = None
             self._indexing_service_generation = 0
             self._embedding_gateway = None
+            self._candidate_gateway = None
+            self._decision_gateway = None
+            self._generation_gateway = None
+            with self._contextual_rag_condition:
+                for session_id, (_key, rag, session) in list(
+                    self._contextual_rag_services.items()
+                ):
+                    old_epoch = self._contextual_rag_epochs.get(session_id, 0)
+                    self._contextual_rag_epochs[session_id] = old_epoch + 1
+                    self._contextual_rag_closed.add(session_id)
+                    del self._contextual_rag_services[session_id]
+                    self._retired_contextual_rag.setdefault(session_id, []).append(
+                        (old_epoch, rag, session)
+                    )
+                    retired_session_ids.append(session_id)
+                self._contextual_rag_condition.notify_all()
+        for session_id in retired_session_ids:
+            self._close_retired_contextual_rag(session_id)
+        seen: set[int] = set()
+        for old_gateway in old_gateways:
+            identity = id(old_gateway)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            close = getattr(old_gateway, "close", None)
+            if callable(close):
+                try:
+                    result = close()
+                    if hasattr(result, "__await__"):
+                        asyncio.run(result)
+                except Exception:
+                    logger.debug("Closing a retired model gateway failed.")
         completion = Future()
         completion.set_result(self._model_readiness)
         return completion

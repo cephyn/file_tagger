@@ -209,6 +209,12 @@ class LMStudioReadinessService:
         }
 
         for role in ("generation", "decision", "embedding"):
+            embedding_failures_start = (
+                len(missing_models),
+                len(incompatible_models),
+                len(errors),
+                len(instructions),
+            )
             role_choices = choices[role]
             if not role_choices:
                 blocked_model_roles.add(role)
@@ -357,25 +363,19 @@ class LMStudioReadinessService:
                     selected_values[role] = candidate.key
                     blocked_model_roles.discard(role)
                     missing_roles.discard(role)
-                    if attempted_incompatible:
-                        incompatible_models[:] = [
-                            key
-                            for key in incompatible_models
-                            if key not in attempted_incompatible
+                    if role == "embedding":
+                        (
+                            missing_count,
+                            incompatible_count,
+                            errors_count,
+                            instructions_count,
+                        ) = embedding_failures_start
+                        missing_models[:] = missing_models[:missing_count]
+                        incompatible_models[:] = incompatible_models[
+                            :incompatible_count
                         ]
-                        errors[:] = [
-                            error
-                            for error in errors
-                            if "embedding model returned unsupported dimensions"
-                            not in error
-                        ]
-                        instructions[:] = [
-                            instruction
-                            for instruction in instructions
-                            if instruction
-                            != "Select a different LM Studio embedding model with "
-                            "256, 512, or 768 dimensions."
-                        ]
+                        errors[:] = errors[:errors_count]
+                        instructions[:] = instructions[:instructions_count]
                     break
 
                 if successful_profile is None:

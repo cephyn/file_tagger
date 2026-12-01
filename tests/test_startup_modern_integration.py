@@ -402,6 +402,16 @@ def test_apply_model_selections_persists_without_starting_full_readiness(
         ready=False,
         provider="lmstudio",
         available_models=(),
+        profiles=(
+            ModelProfile(
+                role="embedding",
+                model="old-embedding",
+                digest="old-digest",
+                context_length=4096,
+                dimensions=768,
+                capabilities=("embedding",),
+            ),
+        ),
     )
 
     start_calls = []
@@ -425,6 +435,8 @@ def test_apply_model_selections_persists_without_starting_full_readiness(
     assert config.lmstudio_models["inference"] == "qwen-generation"
     assert config.lmstudio_models["decision"] == "kev-decision"
     assert config.lmstudio_models["embedding"] == "qwen-embedding"
+    assert runtime.readiness is None
+    assert runtime.selected_profile("embedding") is None
 
 
 def test_provider_switch_cancels_old_index_request(
@@ -1588,12 +1600,9 @@ def test_runtime_persists_model_selections_and_refreshes(
     }
 
     runtime.apply_model_selections(selected)
-    assert runtime.readiness is not None
-    assert runtime.readiness.selected_models == RequiredModels(
-        embedding="embeddinggemma-2:440m",
-        decision="tev1:4b",
-        generation="gemma4:e2b",
-    )
+    assert runtime.readiness is None
+    assert runtime.selected_profile("embedding") is None
+    assert refreshed == []
     restarted = ModernRuntime(
         paths,
         object(),  # type: ignore[arg-type]
