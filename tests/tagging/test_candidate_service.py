@@ -2361,13 +2361,16 @@ def test_runtime_lmstudio_embedding_wrapper_uses_one_role_batch(
         pytest.fail(f"unexpected request: {request.method} {request.url.path}")
 
     real_async_client = httpx.AsyncClient
+    created_clients: list[httpx.AsyncClient] = []
 
     def mock_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
         del args, kwargs
-        return real_async_client(
+        client = real_async_client(
             transport=httpx.MockTransport(handler),
             follow_redirects=False,
         )
+        created_clients.append(client)
+        return client
 
     monkeypatch.setattr(
         lmstudio_gateway_module.httpx,
@@ -2388,31 +2391,37 @@ def test_runtime_lmstudio_embedding_wrapper_uses_one_role_batch(
         None,
     )
 
-    result = asyncio.run(
-        recommend_tags_async(
-            "document state",
-            file_hash="runtime-lmstudio-batch",
-            extraction_version="tag-v1",
-            search=FakeSearch([]),
-            candidate_model="candidate-key",
-            decision_model="decision-key",
-            candidate_model_digest="candidate-digest",
-            decision_model_digest="decision-digest",
-            cache=InMemoryTagRecommendationCache(),
-            gateway=FakeGateway(["research"]),
-            decision_gateway=FakeGateway(["research"]),
-            embedding_gateway=embedding_gateway,
-            embedding_profile=profile,
-            embedding_model_digest=profile.digest,
-            lmstudio_embedding_role_batch=True,
+    results = [
+        asyncio.run(
+            recommend_tags_async(
+                "document state",
+                file_hash=f"runtime-lmstudio-batch-{index}",
+                extraction_version="tag-v1",
+                search=FakeSearch([]),
+                candidate_model="candidate-key",
+                decision_model="decision-key",
+                candidate_model_digest="candidate-digest",
+                decision_model_digest="decision-digest",
+                cache=InMemoryTagRecommendationCache(),
+                gateway=FakeGateway(["research"]),
+                decision_gateway=FakeGateway(["research"]),
+                embedding_gateway=embedding_gateway,
+                embedding_profile=profile,
+                embedding_model_digest=profile.digest,
+                lmstudio_embedding_role_batch=True,
+            )
         )
-    )
+        for index in range(3)
+    ]
 
-    assert result.decisions
+    assert all(result.decisions for result in results)
     assert getattr(embedding_gateway, "provider", None) == "lmstudio"
-    assert requests.count(("POST", "/api/v1/models/load")) == 1
-    assert requests.count(("POST", "/v1/embeddings")) == 2
-    assert requests.count(("POST", "/api/v1/models/unload")) == 1
+    assert requests.count(("POST", "/api/v1/models/load")) == 3
+    assert requests.count(("POST", "/v1/embeddings")) == 6
+    assert requests.count(("POST", "/api/v1/models/unload")) == 3
+    assert len(created_clients) == 3
+    assert all(client.is_closed for client in created_clients)
+    assert embedding_gateway._gateways == {}
 
 
 def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:

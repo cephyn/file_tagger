@@ -4,6 +4,7 @@ import asyncio
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
 import os
@@ -109,7 +110,7 @@ class _FreshOllamaEmbeddingGateway:
 
 
 class _FreshLMStudioEmbeddingGateway:
-    """Keep LM Studio embedding calls loop-safe and batch-aware."""
+    """Bind LM Studio embedding gateways to role-batch lifetimes."""
 
     provider = "lmstudio"
 
@@ -122,6 +123,10 @@ class _FreshLMStudioEmbeddingGateway:
         self._api_token = api_token
         self._gateways: dict[asyncio.AbstractEventLoop, LMStudioGateway] = {}
         self._gateway_lock = threading.Lock()
+        self._active_role_batches: dict[
+            asyncio.AbstractEventLoop,
+            int,
+        ] = {}
 
     def _gateway_for_loop(self) -> LMStudioGateway:
         loop = asyncio.get_running_loop()
@@ -136,15 +141,52 @@ class _FreshLMStudioEmbeddingGateway:
             return gateway
 
     async def embed(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._gateway_for_loop().embed(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        with self._gateway_lock:
+            active_role_batch = self._active_role_batches.get(loop, 0) > 0
+        if active_role_batch:
+            return await self._gateway_for_loop().embed(*args, **kwargs)
 
-    def role_batch(self, model: str, **kwargs: Any):
-        return self._gateway_for_loop().role_batch(model, **kwargs)
+        gateway = LMStudioGateway(
+            self._base_url,
+            api_token=self._api_token,
+        )
+        try:
+            return await gateway.embed(*args, **kwargs)
+        finally:
+            await gateway.close()
+
+    @asynccontextmanager
+    async def role_batch(
+        self,
+        model: str,
+        **kwargs: Any,
+    ) -> AsyncIterator[Any]:
+        loop = asyncio.get_running_loop()
+        gateway = self._gateway_for_loop()
+        with self._gateway_lock:
+            self._active_role_batches[loop] = (
+                self._active_role_batches.get(loop, 0) + 1
+            )
+        try:
+            async with gateway.role_batch(model, **kwargs) as leased:
+                yield leased
+        finally:
+            with self._gateway_lock:
+                remaining = self._active_role_batches.get(loop, 0) - 1
+                if remaining > 0:
+                    self._active_role_batches[loop] = remaining
+                else:
+                    self._active_role_batches.pop(loop, None)
+                if self._gateways.get(loop) is gateway:
+                    self._gateways.pop(loop, None)
+            await gateway.close()
 
     async def close(self) -> None:
         with self._gateway_lock:
             gateways = tuple(self._gateways.values())
             self._gateways.clear()
+            self._active_role_batches.clear()
         for gateway in gateways:
             await gateway.close()
 
@@ -588,6 +630,7 @@ class ModernRuntime:
                     self._candidate_gateway,
                     self._decision_gateway,
                     self._generation_gateway,
+                    self._embedding_gateway,
                 )
                 if gateway is not None
             )

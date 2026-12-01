@@ -258,7 +258,11 @@ class LMStudioGateway:
         return f"{self.base_url}{path}"
 
     async def close(self) -> None:
-        close = getattr(self._client, "close", None)
+        close = getattr(
+            self._client,
+            "aclose",
+            getattr(self._client, "close", None),
+        )
         if close is not None:
             result = close()
             if hasattr(result, "__await__"):
