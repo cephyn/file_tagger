@@ -722,6 +722,14 @@ class LMStudioGateway:
                 and active_state.includes(ancestry)
             )
 
+    def _reject_acquisition_during_close(self) -> None:
+        with self._close_lock:
+            closing = self._close_requested or self._closed
+        if closing and not self._close_owns_active_lease():
+            raise LMStudioUnavailableError(
+                "LM Studio gateway is closing."
+            )
+
     async def close(self) -> None:
         with self._close_lock:
             if self._closed:
@@ -1020,6 +1028,7 @@ class LMStudioGateway:
                 "another role batch is active."
             )
 
+        self._reject_acquisition_during_close()
         inherited_state = self._model_lease_owner.get()
         with self._model_lease_state_lock:
             active_state = self._active_model_lease
@@ -1167,6 +1176,7 @@ class LMStudioGateway:
         ):
             yield inherited_batch.model
             return
+        self._reject_acquisition_during_close()
         inherited_state = self._model_lease_owner.get()
         with self._model_lease_state_lock:
             active_state = self._active_model_lease
