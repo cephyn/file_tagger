@@ -731,7 +731,10 @@ class AIProviderSettingsDialog(QDialog):
                 except Exception:
                     lmstudio_models = {}
 
-        if not lmstudio_models and self._report.selected_models is not None:
+        if not any(
+            isinstance(value, str) and value.strip()
+            for value in lmstudio_models.values()
+        ) and self._report is not None and self._report.selected_models is not None:
             lmstudio_models = {
                 role: value
                 for role, value in self._report.selected_models.as_mapping().items()
@@ -881,7 +884,6 @@ class AIProviderSettingsDialog(QDialog):
         self._refresh_future = None
         self._refresh_future_generation = 0
         self._refresh_origin_provider = None
-        self._lmstudio_draft_models = None
         while True:
             try:
                 self._completion_queue.get_nowait()
@@ -1171,7 +1173,6 @@ class AIProviderSettingsDialog(QDialog):
         self._refresh_future = None
         self._refresh_future_generation = 0
         self._refresh_origin_provider = None
-        self._lmstudio_draft_models = None
         while True:
             try:
                 self._completion_queue.get_nowait()
@@ -1182,6 +1183,7 @@ class AIProviderSettingsDialog(QDialog):
         if origin == "Gemini":
             if isinstance(report, ReadinessReport):
                 self._apply_gemini_report(report)
+                self._lmstudio_draft_models = None
                 return
 
             if error is not None:
@@ -1195,6 +1197,7 @@ class AIProviderSettingsDialog(QDialog):
                 failure = str(failure)
             if self.provider_selector.currentText() == "Gemini":
                 self._show_gemini_refresh_failure(failure)
+            self._lmstudio_draft_models = None
             return
 
         if isinstance(report, ReadinessReport):
@@ -1214,8 +1217,10 @@ class AIProviderSettingsDialog(QDialog):
                         failure,
                         instructions=report.instructions,
                     )
+                self._lmstudio_draft_models = None
                 return
             self._apply_lmstudio_report(report)
+            self._lmstudio_draft_models = None
             return
 
         if error is not None:
@@ -1229,6 +1234,7 @@ class AIProviderSettingsDialog(QDialog):
             failure = str(failure)
         if self.provider_selector.currentText() == "LM Studio":
             self._show_refresh_failure(failure)
+        self._lmstudio_draft_models = None
 
     def _apply_lmstudio_report(self, report: ReadinessReport) -> None:
         self._lmstudio_report = report

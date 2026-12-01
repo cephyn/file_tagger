@@ -1416,6 +1416,48 @@ def test_restore_model_selection_ui_handles_none_model(qtbot) -> None:
     assert dialog.model_selectors["decision"].currentText() == "decision-key"
 
 
+def test_complete_lmstudio_refresh_retains_missing_draft_selection(qtbot) -> None:
+    dialog = AIProviderSettingsDialog(lmstudio_report())
+    qtbot.addWidget(dialog)
+
+    dialog.model_selectors["generation"].addItem("missing-draft")
+    dialog.model_selectors["generation"].setCurrentText("missing-draft")
+    dialog._lmstudio_draft_models = dialog.selected_models()
+    dialog._refresh_origin_provider = "LM Studio"
+    dialog._refresh_generation = 3
+
+    dialog._complete_refresh(lmstudio_report(), generation=3)
+
+    assert dialog.model_selectors["generation"].currentText() == "missing-draft (load required)"
+    assert dialog._lmstudio_draft_models is None
+
+
+def test_no_saved_model_snapshot_rolls_back_to_report_selection(qtbot) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": None,
+        "decision": None,
+        "embedding": None,
+    }
+    model_applies: list[dict[str, str | None]] = []
+
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        model_selection_applier=model_applies.append,
+    )
+    qtbot.addWidget(dialog)
+
+    dialog._runtime_draft_snapshot = dialog._capture_runtime_snapshot()
+    dialog._rollback_runtime_draft()
+
+    assert model_applies[-1] == {
+        "generation": "llm-key",
+        "decision": "decision-key",
+        "embedding": "embedding-key",
+    }
+
+
 def test_accept_pending_refresh_succeeds_without_rollback(
     qtbot,
     monkeypatch,
