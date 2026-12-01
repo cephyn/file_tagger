@@ -2908,6 +2908,154 @@ def test_lmstudio_generation_context_split_calls_remain_in_one_batch() -> None:
     assert events.index("exit:candidate-key") < events.index("decision")
 
 
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_lmstudio_suggestion_lifecycle_loads_each_owned_role_once(
+    preloaded: bool,
+) -> None:
+    active_models: set[str] = set()
+    lifecycle: list[tuple[str, str]] = []
+
+    class LifecycleLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+            self.chat_calls = 0
+            self.decision_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            assert not active_models
+            lifecycle.append(("load", model))
+            if preloaded:
+                lifecycle.append(("preloaded", model))
+            active_models.add(model)
+            try:
+                yield SimpleNamespace(key=model)
+            finally:
+                if not preloaded:
+                    active_models.remove(model)
+                    lifecycle.append(("unload", model))
+                else:
+                    active_models.remove(model)
+                lifecycle.append(("exit", model))
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            dimensions = 768 if role == "embedding" else None
+            capabilities = (
+                ("embedding",)
+                if role == "embedding"
+                else ("completion",)
+                if role == "generation"
+                else ("systemone",)
+            )
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"{role}-digest",
+                context_length=32_768,
+                dimensions=dimensions,
+                capabilities=capabilities,
+            )
+
+        async def embed(
+            self,
+            model: str,
+            text: str | Sequence[str],
+            *,
+            dimensions: int | None = None,
+            truncate: bool = False,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, truncate
+            assert not active_models or "embedding-key" in active_models
+            self.embed_calls += 1
+            vector = tuple([0.1] * (dimensions or 768))
+            return (vector,)
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            assert active_models == {"candidate-key"}
+            self.chat_calls += 1
+            return json.dumps({"candidates": ["new tag"]})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state
+            assert active_models == {"decision-key"}
+            self.decision_calls += 1
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    gateway = LifecycleLMStudioGateway()
+    embedding_profile = ModelProfile(
+        role="embedding",
+        model="embedding-key",
+        digest="embedding-digest",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "single file lifecycle document",
+            file_hash="lmstudio-end-to-end-lifecycle",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest="generation-digest",
+            decision_model_digest="decision-digest",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=gateway,
+            decision_gateway=gateway,
+            embedding_gateway=gateway,
+            embedding_profile=embedding_profile,
+            embedding_model_digest=embedding_profile.digest,
+            lmstudio_embedding_role_batch=True,
+        )
+    )
+
+    assert result.decisions
+    assert gateway.embed_calls == 2
+    assert gateway.chat_calls == 1
+    assert gateway.decision_calls == 1
+    assert lifecycle.count(("load", "embedding-key")) == 1
+    assert lifecycle.count(("load", "candidate-key")) == 1
+    assert lifecycle.count(("load", "decision-key")) == 1
+    if preloaded:
+        assert not any(operation == "unload" for operation, _ in lifecycle)
+    else:
+        assert lifecycle.count(("unload", "embedding-key")) == 1
+        assert lifecycle.count(("unload", "candidate-key")) == 1
+        assert lifecycle.count(("unload", "decision-key")) == 1
+    assert lifecycle.index(("exit", "embedding-key")) < lifecycle.index(
+        ("load", "candidate-key")
+    )
+    assert lifecycle.index(("exit", "candidate-key")) < lifecycle.index(
+        ("load", "decision-key")
+    )
+
+
 def test_lmstudio_decision_batch_starts_after_generation_batch() -> None:
     events: list[str] = []
 
