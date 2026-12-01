@@ -66,6 +66,7 @@ _STRUCTURED_TEXT_SUBTYPES = frozenset(
     {"calendar", "html", "rtf", "sgml", "xml"}
 )
 TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v1"
+RUNTIME_READINESS_WAIT_SECONDS = 300.0
 
 
 def _existing_tag_names(db_session: Any) -> tuple[str, ...]:
@@ -344,7 +345,9 @@ class TagSuggester:
                     None,
                 )
                 if callable(wait_for_readiness):
-                    wait_for_readiness(timeout_seconds=30.0)
+                    wait_for_readiness(
+                        timeout_seconds=RUNTIME_READINESS_WAIT_SECONDS
+                    )
                 candidate_model = _runtime_selected_model(
                     self.modern_runtime,
                     "generation",
@@ -354,15 +357,26 @@ class TagSuggester:
                     "decision",
                 )
                 if candidate_model is None or decision_model is None:
+                    readiness_thread = getattr(
+                        self.modern_runtime,
+                        "_readiness_thread",
+                        None,
+                    )
+                    is_alive = getattr(readiness_thread, "is_alive", None)
+                    readiness_is_active = (
+                        callable(is_alive) and bool(is_alive())
+                    )
                     start_readiness = getattr(
                         self.modern_runtime,
                         "start_readiness",
                         None,
                     )
-                    if callable(start_readiness):
+                    if callable(start_readiness) and not readiness_is_active:
                         start_readiness()
                         if callable(wait_for_readiness):
-                            wait_for_readiness(timeout_seconds=30.0)
+                            wait_for_readiness(
+                                timeout_seconds=RUNTIME_READINESS_WAIT_SECONDS
+                            )
                         candidate_model = _runtime_selected_model(
                             self.modern_runtime,
                             "generation",
@@ -375,6 +389,14 @@ class TagSuggester:
                 candidate_model = None
                 decision_model = None
             embedding_profile = _runtime_embedding_profile(self.modern_runtime)
+            candidate_model_digest = _runtime_model_digest(
+                self.modern_runtime,
+                "generation",
+            )
+            decision_model_digest = _runtime_model_digest(
+                self.modern_runtime,
+                "decision",
+            )
             if self.modern_runtime is None:
                 service = CandidateService(
                     HybridSearch(
@@ -479,6 +501,8 @@ class TagSuggester:
                     cache=selected_cache,
                     candidate_model=candidate_model,
                     decision_model=decision_model,
+                    candidate_model_digest=candidate_model_digest,
+                    decision_model_digest=decision_model_digest,
                     lmstudio_embedding_role_batch=(
                         lmstudio_embedding_role_batch
                     ),
@@ -802,6 +826,69 @@ def _runtime_selected_model(runtime: Any | None, role: str) -> str | None:
         return None
     profile = report.selected_profile(role)
     return profile.model if profile is not None else None
+
+
+def _runtime_model_digest(runtime: Any | None, role: str) -> str | None:
+    if runtime is None:
+        return None
+    model_property_name = {
+        "generation": "candidate_model",
+        "decision": "decision_model",
+    }.get(role)
+    selected_model: str | None = None
+    if model_property_name is not None:
+        selected_model = getattr(
+            runtime,
+            model_property_name,
+            _MISSING_RUNTIME_VALUE,
+        )
+        if selected_model is _MISSING_RUNTIME_VALUE:
+            selected_model = None
+        elif selected_model is None:
+            return None
+        elif not isinstance(selected_model, str) or not selected_model.strip():
+            raise ValueError(f"The active {role} model is invalid.")
+    property_name = {
+        "generation": "generation_profile",
+        "decision": "decision_profile",
+    }.get(role)
+    if property_name is not None:
+        profile = getattr(
+            runtime,
+            property_name,
+            _MISSING_RUNTIME_VALUE,
+        )
+        if profile is not _MISSING_RUNTIME_VALUE:
+            if profile is None:
+                return None
+            if not isinstance(profile, ModelProfile):
+                raise ValueError(f"The active {role} profile is invalid.")
+            if (
+                selected_model is not None
+                and profile.model != selected_model
+            ):
+                return None
+            return profile.digest
+    selected_profile = getattr(runtime, "selected_profile", None)
+    if callable(selected_profile):
+        try:
+            profile = selected_profile(role)
+        except (TypeError, ValueError):
+            profile = None
+        if profile is not None:
+            if not isinstance(profile, ModelProfile):
+                raise ValueError(f"The active {role} profile is invalid.")
+            if (
+                selected_model is not None
+                and profile.model != selected_model
+            ):
+                return None
+            return profile.digest
+    report = getattr(runtime, "readiness", None)
+    if report is None:
+        return None
+    profile = report.selected_profile(role)
+    return profile.digest if profile is not None else None
 
 
 def _runtime_selection_error(runtime: Any) -> str:

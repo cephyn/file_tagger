@@ -39,6 +39,7 @@ from file_tagger.tagging.cache import (
     InMemoryTagRecommendationCache,
 )
 from file_tagger.tagging.candidate_service import (
+    _candidate_set_digest,
     _embed_document_query,
     _generate_candidates,
     _split_document_state_text,
@@ -2038,6 +2039,66 @@ def test_runtime_helpers_do_not_fall_back_to_stale_readiness_report() -> None:
     assert _runtime_selected_model(runtime, "decision") is None
 
 
+def test_runtime_profiles_pass_candidate_and_decision_digests_to_candidate_service(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger import tag_suggestion
+    from file_tagger.tag_suggestion import TagSuggester
+
+    factory = create_session_factory(tmp_path / "runtime-profile-digests.sqlite")
+    source = tmp_path / "runtime-profile-digests.txt"
+    source.write_text("runtime profile digests", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    class CapturingCandidateService:
+        def __init__(self, search: Any, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        def recommend(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(decisions=())
+
+    monkeypatch.setattr(
+        tag_suggestion,
+        "CandidateService",
+        CapturingCandidateService,
+    )
+    generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:candidate-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    runtime = SimpleNamespace(
+        session_factory=factory,
+        selected_profile=lambda role: (
+            generation_profile if role == "generation" else decision_profile
+        ),
+        candidate_model="candidate-a",
+        decision_model="decision-a",
+        candidate_gateway=object(),
+        decision_gateway=object(),
+        embedding_gateway=None,
+    )
+
+    TagSuggester(
+        SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+        cache=InMemoryTagRecommendationCache(),
+        modern_runtime=runtime,
+    ).recommend_tags_for_file(str(source))
+
+    assert captured["candidate_model_digest"] == "sha256:candidate-a"
+    assert captured["decision_model_digest"] == "sha256:decision-a"
+
+
 def test_production_tag_suggester_uses_query_aware_fts_without_embedding_profile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2596,7 +2657,7 @@ def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
     assert candidate_gateway.decision_calls == []
 
 
-def test_lmstudio_generation_readiness_and_candidate_generation_share_one_batch() -> None:
+def test_lmstudio_generation_profile_digest_is_resolved_outside_role_batch() -> None:
     events: list[tuple[str, str]] = []
 
     class LMStudioGenerationGateway:
@@ -2686,7 +2747,8 @@ def test_lmstudio_generation_readiness_and_candidate_generation_share_one_batch(
     )
 
     assert result.decisions
-    assert events[0] == ("generation_enter", "candidate-key")
+    assert events[0] == ("profile", "generation:candidate-key")
+    assert events[1] == ("generation_enter", "candidate-key")
     assert candidate_gateway.chat_calls == 1
     assert events.index(("generation_exit", "candidate-key")) < events.index(
         ("decision", "decision-key")
@@ -2801,7 +2863,11 @@ def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
             return ModelProfile(
                 role=role,
                 model=model,
-                digest=f"{role}-digest",
+                digest=(
+                    "candidate-digest"
+                    if role == "generation"
+                    else "decision-digest"
+                ),
                 context_length=32_768,
                 capabilities=("completion",),
             )
@@ -2859,7 +2925,7 @@ def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
             search=FakeSearch([]),
             candidate_model="candidate-key",
             decision_model="decision-key",
-            candidate_model_digest="candidate-digest",
+            candidate_model_digest=None,
             decision_model_digest="decision-digest",
             cache=cache,
             gateway=gateway,
@@ -2871,3 +2937,105 @@ def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
     assert gateway.batch_calls == 0
     assert gateway.chat_calls == 0
     assert gateway.decision_calls == 0
+
+
+def test_lmstudio_cache_identity_changes_when_generation_profile_digest_changes() -> None:
+    class ModelSpecificLMStudioGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.profile_calls: list[tuple[str, str]] = []
+            self.batch_calls = 0
+            self.chat_calls = 0
+            self.decision_calls = 0
+
+        @asynccontextmanager
+        async def role_batch(self, model: str):
+            del model
+            self.batch_calls += 1
+            yield SimpleNamespace(key="candidate-b")
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            self.profile_calls.append((role, model))
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"candidate-digest:{model}",
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            self.chat_calls += 1
+            return json.dumps({"candidates": ["research"]})
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> SimpleNamespace:
+            del model, state
+            self.decision_calls += 1
+            answer = {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {"accept": 0.9, "review": 0.05, "reject": 0.05},
+                "confidence": 0.9,
+            }
+            return SimpleNamespace(
+                answers={name: answer for name in questions},
+            )
+
+    gateway = ModelSpecificLMStudioGateway()
+    cache = InMemoryTagRecommendationCache()
+    document_digest = hashlib.sha256(b"document state").hexdigest()
+    candidate_set_digest = _candidate_set_digest(())
+    cache.store(
+        CachedTagRecommendations(
+            file_hash="lmstudio-model-specific-cache",
+            document_state_digest=document_digest,
+            extraction_version="tag-v1",
+            candidate_model_digest="candidate-digest:candidate-a",
+            decision_model_digest="decision-digest",
+            candidate_set_digest=candidate_set_digest,
+            max_candidates=24,
+            confirmation_threshold=0.7,
+            decisions=(
+                TagDecision(
+                    tag="cached",
+                    decision="accept",
+                    confidence=0.9,
+                ),
+            ),
+        )
+    )
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="lmstudio-model-specific-cache",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-b",
+            decision_model="decision-key",
+            candidate_model_digest=None,
+            decision_model_digest="decision-digest",
+            cache=cache,
+            gateway=gateway,
+            decision_gateway=gateway,
+        )
+    )
+
+    assert "research" in {item.tag for item in result.decisions}
+    assert gateway.profile_calls[0] == ("generation", "candidate-b")
+    assert gateway.chat_calls == 1

@@ -231,14 +231,12 @@ async def recommend_tags_async(
             and getattr(selected_gateway, "provider", None) == "lmstudio"
             and callable(getattr(selected_gateway, "role_batch", None))
         )
-        resolved_candidate_digest = candidate_model_digest
-        if not lmstudio_generation_role_batch:
-            resolved_candidate_digest = await _model_digest(
-                selected_gateway,
-                role="generation",
-                model=candidate_model,
-                digest=candidate_model_digest,
-            )
+        resolved_candidate_digest = await _model_digest(
+            selected_gateway,
+            role="generation",
+            model=candidate_model,
+            digest=candidate_model_digest,
+        )
         resolved_decision_digest = await _model_digest(
             selected_decision_gateway,
             role="decision",
@@ -396,12 +394,6 @@ async def recommend_tags_async(
             if lmstudio_generation_batch:
                 role_batch = getattr(selected_gateway, "role_batch")
                 async with role_batch(candidate_model):
-                    resolved_candidate_digest = await _model_digest(
-                        selected_gateway,
-                        role="generation",
-                        model=candidate_model,
-                        digest=candidate_model_digest,
-                    )
                     generated = await _generate_candidates(
                         selected_gateway,
                         document_state=document_state,
