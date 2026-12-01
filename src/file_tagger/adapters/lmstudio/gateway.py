@@ -75,6 +75,48 @@ class _RoleBatchState:
     ) -> None:
         self.gateway = gateway
         self.model = model
+        self.token: object | None = None
+        self.ancestry: tuple[FrameType, ...] = ()
+        self.owner_task: asyncio.Task[Any] | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.token is not None
+
+    def begin(
+        self,
+        token: object,
+        ancestry: tuple[FrameType, ...],
+    ) -> None:
+        self.token = token
+        self.ancestry = ancestry
+        self.owner_task = asyncio.current_task()
+
+    def end(self, token: object) -> None:
+        if self.token is token:
+            self.token = None
+            self.ancestry = ()
+            self.owner_task = None
+
+    def includes(self, ancestry: tuple[FrameType, ...]) -> bool:
+        return any(
+            active_frame is current_frame
+            for active_frame in self.ancestry
+            for current_frame in ancestry
+        )
+
+    def live_for(self, ancestry: tuple[FrameType, ...]) -> bool:
+        if not self.active:
+            return False
+        current_task = asyncio.current_task()
+        return (
+            current_task is self.owner_task
+            or self.includes(ancestry)
+            or (
+                self.owner_task is not None
+                and current_task is not self.owner_task
+            )
+        )
 
 
 def _profile_digest(
@@ -461,8 +503,9 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
+        ancestry = self._model_lease_ancestry()
         inherited_batch = self._role_batch_owner.get()
-        if inherited_batch is not None:
+        if inherited_batch is not None and inherited_batch.live_for(ancestry):
             if (
                 inherited_batch.gateway is self
                 and inherited_batch.model.key == requested_model
@@ -474,7 +517,6 @@ class LMStudioGateway:
                 "another role batch is active."
             )
 
-        ancestry = self._model_lease_ancestry()
         inherited_state = self._model_lease_owner.get()
         with self._model_lease_state_lock:
             active_state = self._active_model_lease
@@ -501,6 +543,8 @@ class LMStudioGateway:
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
         batch_token: object | None = None
+        batch_state: _RoleBatchState | None = None
+        batch_lifetime_token: object | None = None
         try:
             selected = next(
                 (
@@ -536,6 +580,8 @@ class LMStudioGateway:
 
             batch_state = _RoleBatchState(self, leased_model)
             batch_token = self._role_batch_owner.set(batch_state)
+            batch_lifetime_token = object()
+            batch_state.begin(batch_lifetime_token, ancestry)
             yield leased_model
         except BaseException as exc:
             primary_error = exc
@@ -544,6 +590,8 @@ class LMStudioGateway:
             try:
                 if batch_token is not None:
                     self._role_batch_owner.reset(batch_token)
+                if batch_state is not None and batch_lifetime_token is not None:
+                    batch_state.end(batch_lifetime_token)
                 if owned_instance_id is not None:
                     await self.unload_model(owned_instance_id)
             except BaseException as unload_error:
@@ -575,15 +623,16 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
+        ancestry = self._model_lease_ancestry()
         inherited_batch = self._role_batch_owner.get()
         if (
             inherited_batch is not None
+            and inherited_batch.live_for(ancestry)
             and inherited_batch.gateway is self
             and inherited_batch.model.key == requested_model
         ):
             yield inherited_batch.model
             return
-        ancestry = self._model_lease_ancestry()
         inherited_state = self._model_lease_owner.get()
         with self._model_lease_state_lock:
             active_state = self._active_model_lease

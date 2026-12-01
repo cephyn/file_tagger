@@ -603,6 +603,108 @@ def test_role_batch_unloads_owned_instance_on_cancellation() -> None:
     assert requests.count(("POST", "/api/v1/models/unload")) == 1
 
 
+def test_role_batch_task_cancellation_unloads_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="embedding-key",
+        display_name="Embedding",
+        type="embedding",
+        loaded=False,
+    )
+    gateway = LMStudioGateway()
+    seen: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        seen.append(f"load:{model_key}")
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        seen.append(f"unload:{instance_id}")
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    async def awaited_operation(started: asyncio.Event, blocked: asyncio.Event) -> None:
+        started.set()
+        await blocked.wait()
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key"):
+            started = asyncio.Event()
+            blocked = asyncio.Event()
+            operation = asyncio.create_task(awaited_operation(started, blocked))
+            await started.wait()
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+    assert seen == ["load:embedding-key", "unload:owned-instance"]
+
+
+def test_role_batch_does_not_reuse_from_child_after_parent_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="embedding-key",
+        display_name="Embedding",
+        type="embedding",
+        loaded=False,
+    )
+    gateway = LMStudioGateway()
+    seen: list[str] = []
+    load_count = 0
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        nonlocal load_count
+        del kwargs
+        load_count += 1
+        instance_id = f"owned-instance-{load_count}"
+        seen.append(f"load:{model_key}:{instance_id}")
+        return {"status": "loaded", "instance_id": instance_id}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        seen.append(f"unload:{instance_id}")
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def child_lease(release: asyncio.Event) -> None:
+        await release.wait()
+        async with gateway.model_lease("embedding-key") as leased:
+            assert leased.loaded_instance_ids == ("owned-instance-2",)
+
+    async def exercise() -> None:
+        release_child = asyncio.Event()
+        async with gateway.role_batch("embedding-key"):
+            child = asyncio.create_task(child_lease(release_child))
+
+        release_child.set()
+        await child
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+    assert seen == [
+        "load:embedding-key:owned-instance-1",
+        "unload:owned-instance-1",
+        "load:embedding-key:owned-instance-2",
+        "unload:owned-instance-2",
+    ]
+
+
 @pytest.mark.parametrize(
     ("operation", "model_key", "model_type", "endpoint"),
     [
