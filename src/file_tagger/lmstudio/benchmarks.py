@@ -3,6 +3,7 @@ from typing import Any
 from collections import OrderedDict
 from collections.abc import Callable
 from time import monotonic
+from threading import RLock
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -39,6 +40,7 @@ class ReadinessReuseCache:
         self.ttl_seconds = max(0.0, float(ttl_seconds))
         self.max_entries = max(1, int(max_entries))
         self._clock = clock or monotonic
+        self._lock = RLock()
         self._records: OrderedDict[
             tuple[str, str, str, int, int],
             BenchmarkResult,
@@ -46,18 +48,22 @@ class ReadinessReuseCache:
 
     def __len__(self) -> int:
         self._purge_expired()
-        return len(self._records)
+        with self._lock:
+            return len(self._records)
 
-    def _purge_expired(self) -> None:
-        now = self._clock()
-        expired = [
-            key
-            for key, record in self._records.items()
-            if record.recorded_at is None
-            or now - record.recorded_at >= self.ttl_seconds
-        ]
-        for key in expired:
-            del self._records[key]
+    def _purge_expired(self, *, now: float | None = None) -> None:
+        if now is None:
+            now = self._clock()
+        with self._lock:
+            records_snapshot = tuple(self._records.items())
+            expired = [
+                key
+                for key, record in records_snapshot
+                if record.recorded_at is None
+                or now - record.recorded_at >= self.ttl_seconds
+            ]
+            for key in expired:
+                self._records.pop(key, None)
 
     @staticmethod
     def _key(
@@ -84,28 +90,21 @@ class ReadinessReuseCache:
         provider_generation: int = 0,
         selections_generation: int = 0,
     ) -> BenchmarkResult | None:
-        self._purge_expired()
-        record = self._records.get(
-            self._key(
-                role,
-                model,
-                digest,
-                provider_generation,
-                selections_generation,
-            )
+        now = self._clock()
+        key = self._key(
+            role,
+            model,
+            digest,
+            provider_generation,
+            selections_generation,
         )
-        if record is None or not record.success:
-            return None
-        self._records.move_to_end(
-            self._key(
-                role,
-                model,
-                digest,
-                provider_generation,
-                selections_generation,
-            )
-        )
-        return record
+        with self._lock:
+            self._purge_expired(now=now)
+            record = self._records.get(key)
+            if record is None or not record.success:
+                return None
+            self._records.move_to_end(key)
+            return record
 
     def lookup_by_model(
         self,
@@ -115,19 +114,21 @@ class ReadinessReuseCache:
         provider_generation: int = 0,
         selections_generation: int = 0,
     ) -> BenchmarkResult | None:
-        self._purge_expired()
-        for key in reversed(tuple(self._records)):
-            record = self._records[key]
-            if (
-                key[0] == role
-                and key[1] == model
-                and key[3] == provider_generation
-                and key[4] == selections_generation
-                and record.success
-            ):
-                self._records.move_to_end(key)
-                return record
-        return None
+        now = self._clock()
+        with self._lock:
+            self._purge_expired(now=now)
+            for key in reversed(tuple(self._records)):
+                record = self._records[key]
+                if (
+                    key[0] == role
+                    and key[1] == model
+                    and key[3] == provider_generation
+                    and key[4] == selections_generation
+                    and record.success
+                ):
+                    self._records.move_to_end(key)
+                    return record
+            return None
 
     def discard(
         self,
@@ -145,7 +146,8 @@ class ReadinessReuseCache:
             provider_generation,
             selections_generation,
         )
-        self._records.pop(key, None)
+        with self._lock:
+            self._records.pop(key, None)
 
     def publish(
         self,
@@ -173,6 +175,7 @@ class ReadinessReuseCache:
                 updates["dimensions"] = dimensions
             record = role.model_copy(update=updates)
         else:
+            recorded_at = self._clock()
             record = BenchmarkResult(
                 role=role,
                 model=model or "",
@@ -184,18 +187,8 @@ class ReadinessReuseCache:
                 selections_generation=selections_generation,
                 digest=digest,
                 dimensions=dimensions,
-                recorded_at=self._clock(),
+                recorded_at=recorded_at,
             )
-        if not record.success:
-            key = self._key(
-                record.role,
-                record.model,
-                record.digest or "",
-                record.provider_generation,
-                record.selections_generation,
-            )
-            self._records.pop(key, None)
-            return record
         key = self._key(
             record.role,
             record.model,
@@ -203,11 +196,15 @@ class ReadinessReuseCache:
             record.provider_generation,
             record.selections_generation,
         )
-        self._records[key] = record
-        self._records.move_to_end(key)
-        while len(self._records) > self.max_entries:
-            self._records.popitem(last=False)
-        return record
+        with self._lock:
+            if not record.success:
+                self._records.pop(key, None)
+                return record
+            self._records[key] = record
+            self._records.move_to_end(key)
+            while len(self._records) > self.max_entries:
+                self._records.popitem(last=False)
+            return record
 
     def invalidate(
         self,
@@ -215,23 +212,24 @@ class ReadinessReuseCache:
         provider_generation: int | None = None,
         selections_generation: int | None = None,
     ) -> None:
-        if provider_generation is None and selections_generation is None:
-            self._records.clear()
-            return
-        keys = [
-            key
-            for key in self._records
-            if (
-                provider_generation is not None
-                and key[3] != provider_generation
-            )
-            or (
-                selections_generation is not None
-                and key[4] != selections_generation
-            )
-        ]
-        for key in keys:
-            del self._records[key]
+        with self._lock:
+            if provider_generation is None and selections_generation is None:
+                self._records.clear()
+                return
+            keys = [
+                key
+                for key in self._records
+                if (
+                    provider_generation is not None
+                    and key[3] != provider_generation
+                )
+                or (
+                    selections_generation is not None
+                    and key[4] != selections_generation
+                )
+            ]
+            for key in keys:
+                del self._records[key]
 
 
 async def run_model_benchmark(

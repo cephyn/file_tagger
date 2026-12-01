@@ -1,5 +1,7 @@
 import asyncio
 import math
+import threading
+import time
 
 import pytest
 
@@ -641,3 +643,155 @@ def test_readiness_reuse_is_bounded_and_invalidated_by_generation_changes() -> N
         provider_generation=2,
         selections_generation=2,
     ) is None
+
+
+def test_readiness_reuse_cache_is_thread_safe_and_bounded() -> None:
+    cache = ReadinessReuseCache(
+        ttl_seconds=60,
+        max_entries=3,
+        clock=lambda: 100.0,
+    )
+    errors: list[BaseException] = []
+
+    cache.publish(
+        role="generation",
+        model="llm-a",
+        digest="sha256:first",
+        success=True,
+        provider_generation=1,
+        selections_generation=1,
+    )
+    cache.publish(
+        role="decision",
+        model="decision-a",
+        digest="sha256:second",
+        success=True,
+        provider_generation=1,
+        selections_generation=1,
+    )
+    first = next(iter(cache._records.values()))
+    assert first is not None
+
+    class MutatingTimestamp:
+        def __rsub__(self, other: float) -> float:
+            del other
+            cache.publish(
+                role="embedding",
+                model="embedding-a",
+                digest="sha256:mutating",
+                success=True,
+                provider_generation=1,
+                selections_generation=1,
+            )
+            return 0.0
+
+    object.__setattr__(first, "recorded_at", MutatingTimestamp())
+    cache._purge_expired()
+
+    barrier = threading.Barrier(12)
+
+    def publish_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for index in range(3000):
+                cache.publish(
+                    role="generation",
+                    model=f"llm-{index % 8}",
+                    digest=f"sha256:{index % 12}",
+                    success=True,
+                    provider_generation=index % 3,
+                    selections_generation=index % 2,
+                )
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def lookup_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for index in range(3000):
+                cache.lookup(
+                    "generation",
+                    model=f"llm-{index % 8}",
+                    digest=f"sha256:{index % 12}",
+                    provider_generation=index % 3,
+                    selections_generation=index % 2,
+                )
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def lookup_by_model_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for index in range(3000):
+                cache.lookup_by_model(
+                    "generation",
+                    model=f"llm-{index % 8}",
+                    provider_generation=index % 3,
+                    selections_generation=index % 2,
+                )
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def discard_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for index in range(3000):
+                cache.discard(
+                    "generation",
+                    model=f"llm-{index % 8}",
+                    digest=f"sha256:{index % 12}",
+                    provider_generation=index % 3,
+                    selections_generation=index % 2,
+                )
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def invalidate_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for index in range(3000):
+                if index % 2:
+                    cache.invalidate(provider_generation=index % 3)
+                else:
+                    cache.invalidate(
+                        selections_generation=index % 2,
+                    )
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def purge_worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            for _ in range(3000):
+                len(cache)
+                time.sleep(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=publish_worker),
+        threading.Thread(target=publish_worker),
+        threading.Thread(target=lookup_worker),
+        threading.Thread(target=lookup_worker),
+        threading.Thread(target=lookup_by_model_worker),
+        threading.Thread(target=lookup_by_model_worker),
+        threading.Thread(target=discard_worker),
+        threading.Thread(target=discard_worker),
+        threading.Thread(target=invalidate_worker),
+        threading.Thread(target=invalidate_worker),
+        threading.Thread(target=purge_worker),
+        threading.Thread(target=purge_worker),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(cache) <= 3
