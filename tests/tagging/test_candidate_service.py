@@ -10,6 +10,7 @@ from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import event, inspect, select, text
 
@@ -1479,9 +1480,10 @@ def test_production_tag_suggester_retries_runtime_readiness_once(
 
         def __init__(self) -> None:
             self.start_calls = 0
+            self.wait_timeouts: list[float] = []
 
         def wait_for_readiness(self, timeout_seconds: float) -> None:
-            del timeout_seconds
+            self.wait_timeouts.append(timeout_seconds)
 
         def start_readiness(self) -> None:
             self.start_calls += 1
@@ -1511,7 +1513,62 @@ def test_production_tag_suggester_retries_runtime_readiness_once(
     ).recommend_tags_for_file(str(source))
 
     assert runtime.start_calls == 1
+    assert runtime.wait_timeouts == [300.0, 300.0]
     assert result.decisions
+
+
+def test_production_tag_suggester_does_not_restart_active_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "slow-readiness.txt"
+    source.write_text("slow readiness", encoding="utf-8")
+
+    class ActiveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    class SlowRuntime:
+        session_factory = factory
+        readiness = None
+        unavailable_reason = "local model readiness is still being checked."
+        candidate_model = None
+        decision_model = None
+        embedding_profile = None
+        _readiness_thread = ActiveThread()
+
+        def __init__(self) -> None:
+            self.wait_timeouts: list[float] = []
+            self.start_calls = 0
+
+        def wait_for_readiness(self, timeout_seconds: float) -> None:
+            self.wait_timeouts.append(timeout_seconds)
+
+        def start_readiness(self) -> None:
+            self.start_calls += 1
+
+    runtime = SlowRuntime()
+
+    with pytest.raises(
+        ValueError,
+        match="local model readiness is still being checked",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=FakeGateway(["generated"]),
+            cache=InMemoryTagRecommendationCache(),
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert runtime.wait_timeouts == [300.0]
+    assert runtime.start_calls == 0
 
 
 def test_production_tag_suggester_rejects_incomplete_runtime_selection(
@@ -2244,6 +2301,118 @@ def test_lmstudio_embedding_role_batch_covers_readiness_and_document_embedding()
         "File Tagger LM Studio embedding readiness probe.",
         "document state",
     ]
+
+
+def test_runtime_lmstudio_embedding_wrapper_uses_one_role_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from file_tagger.adapters.lmstudio import gateway as lmstudio_gateway_module
+    from file_tagger.modern_context import _FreshLMStudioEmbeddingGateway
+
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "key": "embedding-key",
+                            "display_name": "Test Embedding",
+                            "type": "embedding",
+                            "size_bytes": 20_000,
+                            "max_context_length": 8_192,
+                            "quantization": "F16",
+                            "capabilities": ["embedding"],
+                            "dimensions": 768,
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "embedding-instance"},
+            )
+        if request.url.path == "/v1/embeddings":
+            payload = json.loads(request.content)
+            input_value = payload["input"]
+            count = 1 if isinstance(input_value, str) else len(input_value)
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": index, "embedding": [0.1] * 768}
+                        for index in range(count)
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "unloaded",
+                    "instance_id": "embedding-instance",
+                },
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    real_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        del args, kwargs
+        return real_async_client(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+
+    monkeypatch.setattr(
+        lmstudio_gateway_module.httpx,
+        "AsyncClient",
+        mock_async_client,
+    )
+
+    profile = ModelProfile(
+        role="embedding",
+        model="embedding-key",
+        digest="sha256:embedding",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+    embedding_gateway = _FreshLMStudioEmbeddingGateway(
+        "http://127.0.0.1:1234",
+        None,
+    )
+
+    result = asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="runtime-lmstudio-batch",
+            extraction_version="tag-v1",
+            search=FakeSearch([]),
+            candidate_model="candidate-key",
+            decision_model="decision-key",
+            candidate_model_digest="candidate-digest",
+            decision_model_digest="decision-digest",
+            cache=InMemoryTagRecommendationCache(),
+            gateway=FakeGateway(["research"]),
+            decision_gateway=FakeGateway(["research"]),
+            embedding_gateway=embedding_gateway,
+            embedding_profile=profile,
+            embedding_model_digest=profile.digest,
+            lmstudio_embedding_role_batch=True,
+        )
+    )
+
+    assert result.decisions
+    assert getattr(embedding_gateway, "provider", None) == "lmstudio"
+    assert requests.count(("POST", "/api/v1/models/load")) == 1
+    assert requests.count(("POST", "/v1/embeddings")) == 2
+    assert requests.count(("POST", "/api/v1/models/unload")) == 1
 
 
 def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:

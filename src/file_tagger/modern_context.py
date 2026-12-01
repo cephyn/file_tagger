@@ -109,7 +109,9 @@ class _FreshOllamaEmbeddingGateway:
 
 
 class _FreshLMStudioEmbeddingGateway:
-    """Keep LM Studio embedding calls on a gateway bound to the current event loop."""
+    """Keep LM Studio embedding calls loop-safe and batch-aware."""
+
+    provider = "lmstudio"
 
     def __init__(
         self,
@@ -118,15 +120,32 @@ class _FreshLMStudioEmbeddingGateway:
     ) -> None:
         self._base_url = base_url
         self._api_token = api_token
+        self._gateways: dict[asyncio.AbstractEventLoop, LMStudioGateway] = {}
+        self._gateway_lock = threading.Lock()
+
+    def _gateway_for_loop(self) -> LMStudioGateway:
+        loop = asyncio.get_running_loop()
+        with self._gateway_lock:
+            gateway = self._gateways.get(loop)
+            if gateway is None:
+                gateway = LMStudioGateway(
+                    self._base_url,
+                    api_token=self._api_token,
+                )
+                self._gateways[loop] = gateway
+            return gateway
 
     async def embed(self, *args: Any, **kwargs: Any) -> Any:
-        gateway = LMStudioGateway(
-            self._base_url,
-            api_token=self._api_token,
-        )
-        try:
-            return await gateway.embed(*args, **kwargs)
-        finally:
+        return await self._gateway_for_loop().embed(*args, **kwargs)
+
+    def role_batch(self, model: str, **kwargs: Any):
+        return self._gateway_for_loop().role_batch(model, **kwargs)
+
+    async def close(self) -> None:
+        with self._gateway_lock:
+            gateways = tuple(self._gateways.values())
+            self._gateways.clear()
+        for gateway in gateways:
             await gateway.close()
 
 
@@ -435,7 +454,7 @@ class ModernRuntime:
 
     def wait_for_readiness(
         self,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 300.0,
     ) -> ReadinessReport | None:
         if timeout_seconds <= 0:
             return self.readiness
