@@ -140,7 +140,7 @@ class _OwnedResidency:
         self.generation = generation
         self.timer: threading.Timer | None = None
         self.unloading = False
-        self.unload_complete: asyncio.Event | None = None
+        self.unload_complete: threading.Event | None = None
         self.unload_error: BaseException | None = None
 
 
@@ -216,7 +216,10 @@ class LMStudioGateway:
             )
         )
         self._closed = False
-        self._close_lock = asyncio.Lock()
+        self._close_requested = False
+        self._close_finishing = False
+        self._close_lock = threading.Lock()
+        self._close_complete = threading.Event()
 
     @classmethod
     def _cancel_residency_locked(
@@ -247,16 +250,16 @@ class LMStudioGateway:
     def _begin_owned_unload_locked(
         cls,
         instance_id: str,
-    ) -> tuple[_OwnedResidency | None, bool, asyncio.Event | None]:
+    ) -> tuple[_OwnedResidency | None, bool, threading.Event | None]:
         residency = cls._owned_residency
         if residency is None or residency.instance_id != instance_id:
             return None, False, None
         if residency.unloading:
             if residency.unload_complete is None:
-                residency.unload_complete = asyncio.Event()
+                residency.unload_complete = threading.Event()
             return residency, False, residency.unload_complete
         residency.unloading = True
-        residency.unload_complete = asyncio.Event()
+        residency.unload_complete = threading.Event()
         residency.unload_error = None
         timer = residency.timer
         residency.timer = None
@@ -290,7 +293,7 @@ class LMStudioGateway:
         if not should_unload:
             if residency is not None:
                 if unload_complete is not None:
-                    await unload_complete.wait()
+                    await asyncio.to_thread(unload_complete.wait)
                 if residency.unload_error is not None:
                     raise residency.unload_error
                 return
@@ -446,7 +449,7 @@ class LMStudioGateway:
                     )
                     return
                 current.unloading = True
-                current.unload_complete = asyncio.Event()
+                current.unload_complete = threading.Event()
                 current.unload_error = None
                 timer = current.timer
                 current.timer = None
@@ -454,7 +457,7 @@ class LMStudioGateway:
                     timer.cancel()
                 gateway = current.gateway
             try:
-                asyncio.run(gateway.unload_model(instance_id))
+                gateway._unload_model_synchronously(instance_id)
             except BaseException as exc:
                 with type(self)._owned_residency_lock:
                     current = type(self)._owned_residency
@@ -499,6 +502,75 @@ class LMStudioGateway:
         timer.daemon = True
         residency.timer = timer
         timer.start()
+
+    def _unload_model_synchronously(self, instance_id: str) -> dict[str, Any]:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise ModelMissingError(
+                "An LM Studio model instance identifier is required."
+            )
+        requested_instance_id = instance_id.strip()
+        try:
+            with httpx.Client(
+                base_url=self.base_url,
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+            ) as client:
+                response = client.post(
+                    self._url("/api/v1/models/unload"),
+                    json={"instance_id": requested_instance_id},
+                    headers=self._headers(),
+                )
+        except (
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+        ) as exc:
+            raise self._translate_transport_error(
+                exc,
+                operation="LM Studio model unload",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload is unavailable."
+            ) from exc
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in (401, 403):
+            raise LMStudioAuthenticationError(
+                "LM Studio model unload authentication failed."
+            )
+        if status_code == 404:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload endpoint is unavailable."
+            )
+        if status_code is not None and not 200 <= status_code < 300:
+            raise LMStudioUnavailableError(
+                "LM Studio model unload request failed."
+            )
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed model unload JSON."
+            ) from None
+        if not isinstance(payload, dict):
+            raise LMStudioUnavailableError(
+                "LM Studio returned malformed model unload JSON."
+            )
+        response_instance_id = payload.get("instance_id")
+        if (
+            not isinstance(response_instance_id, str)
+            or not response_instance_id.strip()
+            or response_instance_id.strip() != requested_instance_id
+        ):
+            raise LMStudioUnavailableError(
+                "LM Studio returned an invalid model unload instance."
+            )
+        if payload.get("status") != "unloaded":
+            raise LMStudioUnavailableError(
+                "LM Studio did not finish unloading the model."
+            )
+        return payload
 
     def _reuse_owned_residency(
         self,
@@ -636,23 +708,64 @@ class LMStudioGateway:
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
 
+    def _close_owns_active_lease(self) -> bool:
+        ancestry = self._model_lease_ancestry()
+        inherited_state = self._model_lease_owner.get()
+        with type(self)._model_lease_state_lock:
+            active_state = type(self)._active_model_lease
+            return (
+                inherited_state is not None
+                and inherited_state.active
+            ) or (
+                active_state is not None
+                and active_state.active
+                and active_state.includes(ancestry)
+            )
+
     async def close(self) -> None:
-        async with self._close_lock:
-            if not self._closed:
-                await self._flush_owned_residency()
-                with type(self)._owned_residency_lock:
-                    if type(self)._owned_residency is not None:
-                        return
-                close = getattr(
-                    self._client,
-                    "aclose",
-                    getattr(self._client, "close", None),
-                )
-                if close is not None:
-                    result = close()
-                    if hasattr(result, "__await__"):
-                        await result
+        with self._close_lock:
+            if self._closed:
+                return
+            self._close_requested = True
+            if self._close_owns_active_lease():
+                return
+            if self._close_finishing:
+                close_complete = self._close_complete
+            else:
+                close_complete = None
+                self._close_complete.clear()
+                self._close_finishing = True
+        if close_complete is not None:
+            await asyncio.to_thread(close_complete.wait)
+            return
+
+        try:
+            await self._flush_owned_residency()
+            with type(self)._owned_residency_lock:
+                if type(self)._owned_residency is not None:
+                    with self._close_lock:
+                        self._close_finishing = False
+                        self._close_complete.set()
+                    return
+            close = getattr(
+                self._client,
+                "aclose",
+                getattr(self._client, "close", None),
+            )
+            if close is not None:
+                result = close()
+                if hasattr(result, "__await__"):
+                    await result
+            with self._close_lock:
                 self._closed = True
+                self._close_requested = False
+                self._close_finishing = False
+                self._close_complete.set()
+        except BaseException:
+            with self._close_lock:
+                self._close_finishing = False
+                self._close_complete.set()
+            raise
 
     async def system_one(
         self,
@@ -1031,6 +1144,8 @@ class LMStudioGateway:
                 else:
                     self._model_lease_owner.set(None)
                 self._model_lease_lock.release()
+                if self._close_requested:
+                    await self.close()
 
     @asynccontextmanager
     async def model_lease(
@@ -1163,6 +1278,8 @@ class LMStudioGateway:
                 else:
                     self._model_lease_owner.set(None)
                 self._model_lease_lock.release()
+                if self._close_requested:
+                    await self.close()
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:
         if not isinstance(instance_id, str) or not instance_id.strip():

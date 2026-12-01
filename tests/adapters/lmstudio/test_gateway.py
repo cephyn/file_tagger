@@ -323,13 +323,13 @@ def test_idle_residency_expiry_unloads_matching_owned_instance(
         del model_key, kwargs
         return {"status": "loaded", "instance_id": "owned-instance"}
 
-    async def unload_model(instance_id: str) -> dict[str, object]:
+    def unload_model(instance_id: str) -> dict[str, object]:
         unloads.append(instance_id)
         return {"status": "unloaded", "instance_id": instance_id}
 
     monkeypatch.setattr(gateway, "list_models", list_models)
     monkeypatch.setattr(gateway, "load_model", load_model)
-    monkeypatch.setattr(gateway, "unload_model", unload_model)
+    monkeypatch.setattr(gateway, "_unload_model_synchronously", unload_model)
 
     async def exercise() -> None:
         async with gateway.model_lease("llm-key"):
@@ -360,13 +360,13 @@ def test_idle_residency_stale_timer_cannot_unload_reused_instance(
         del model_key, kwargs
         return {"status": "loaded", "instance_id": "owned-instance"}
 
-    async def unload_model(instance_id: str) -> dict[str, object]:
+    def unload_model(instance_id: str) -> dict[str, object]:
         unloads.append(instance_id)
         return {"status": "unloaded", "instance_id": instance_id}
 
     monkeypatch.setattr(gateway, "list_models", list_models)
     monkeypatch.setattr(gateway, "load_model", load_model)
-    monkeypatch.setattr(gateway, "unload_model", unload_model)
+    monkeypatch.setattr(gateway, "_unload_model_synchronously", unload_model)
 
     async def exercise() -> None:
         async with gateway.model_lease("llm-key"):
@@ -452,6 +452,238 @@ def test_close_flushes_owned_idle_residency_idempotently(
     asyncio.run(exercise())
 
     assert unloads == ["owned-instance"]
+
+
+def test_idle_timer_unload_uses_sync_http_boundary_without_async_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded=False,
+    )
+    gateway = LMStudioGateway(
+        "http://127.0.0.1:1234",
+        api_token="test-token",
+        idle_timeout_seconds=0.01,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"status": "unloaded", "instance_id": "owned-instance"},
+        )
+
+    sync_clients: list[httpx.Client] = []
+    original_client = httpx.Client
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.Client:
+        del args
+        kwargs["transport"] = httpx.MockTransport(handler)
+        client = original_client(**kwargs)
+        sync_clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        del instance_id
+        raise AssertionError("timer unload must not use the async gateway client")
+
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    residency = gateway._schedule_owned_residency(model, "owned-instance")
+    residency.timer.join(timeout=1.0)
+
+    assert len(requests) == 1
+    assert requests[0].method == "POST"
+    assert requests[0].url.path == "/api/v1/models/unload"
+    assert requests[0].headers["authorization"] == "Bearer test-token"
+    assert sync_clients
+
+
+def test_close_inside_active_role_lease_defers_client_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded=False,
+    )
+    close_calls: list[str] = []
+
+    class CloseTrackingClient:
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            del args, kwargs
+            raise AssertionError("unexpected async HTTP call")
+
+        async def aclose(self) -> None:
+            close_calls.append("async-close")
+
+        def close(self) -> None:
+            close_calls.append("sync-close")
+
+    gateway = LMStudioGateway(
+        idle_timeout_seconds=60.0,
+        client=CloseTrackingClient(),
+    )
+    unloads: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del model_key, kwargs
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        unloads.append(instance_id)
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.role_batch("llm-key"):
+            await gateway.close()
+            assert close_calls == []
+
+    asyncio.run(exercise())
+
+    assert unloads == ["owned-instance"]
+    assert close_calls == ["async-close"]
+    assert gateway._closed is True
+
+
+def test_close_is_safe_across_event_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded=False,
+    )
+    close_calls: list[str] = []
+
+    class CloseTrackingClient:
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            del args, kwargs
+            raise AssertionError("unexpected async HTTP call")
+
+        async def aclose(self) -> None:
+            close_calls.append("async-close")
+
+    gateway = LMStudioGateway(
+        idle_timeout_seconds=60.0,
+        client=CloseTrackingClient(),
+    )
+    unloads: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del model_key, kwargs
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        unloads.append(instance_id)
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def first_loop() -> None:
+        async with gateway.model_lease("llm-key"):
+            pass
+
+    asyncio.run(first_loop())
+    asyncio.run(gateway.close())
+    asyncio.run(gateway.close())
+
+    assert unloads == ["owned-instance"]
+    assert close_calls == ["async-close"]
+
+
+def test_stale_timer_cannot_interrupt_replacement_loading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+        loaded=False,
+    )
+    gateway = LMStudioGateway(
+        "http://127.0.0.1:1234",
+        idle_timeout_seconds=60.0,
+    )
+    events: list[str] = []
+    sync_unload_calls: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (llm,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        events.append(f"load:{model_key}")
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        del instance_id
+        raise AssertionError("timer/replacement unload must use sync HTTP boundary")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        sync_unload_calls.append("unload")
+        return httpx.Response(
+            200,
+            json={"status": "unloaded", "instance_id": "owned-instance"},
+        )
+
+    original_client = httpx.Client
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.Client:
+        del args
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.model_lease("llm-key"):
+            pass
+
+        with LMStudioGateway._owned_residency_lock:
+            residency = LMStudioGateway._owned_residency
+            assert residency is not None
+            stale_args = (
+                residency.token,
+                residency.instance_id,
+                residency.last_used,
+                residency.generation,
+            )
+
+        async with gateway.model_lease("llm-key"):
+            pass
+
+        gateway._idle_residency_expired(*stale_args)
+        await asyncio.sleep(0.001)
+
+    asyncio.run(exercise())
+
+    assert events == ["load:llm-key"]
+    assert sync_unload_calls == []
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
