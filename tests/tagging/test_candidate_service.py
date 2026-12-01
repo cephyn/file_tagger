@@ -2700,6 +2700,66 @@ def test_snapshotless_runtime_rejects_mixed_explicit_profile_sources() -> None:
     assert _runtime_readiness_configuration(runtime) is None
 
 
+def test_snapshotless_runtime_rejects_conflicting_embedding_profile_sources() -> None:
+    from file_tagger.tag_suggestion import _runtime_readiness_configuration
+
+    readiness_profile = ModelProfile(
+        role="embedding",
+        model="embedding-a",
+        digest="sha256:readiness-embedding",
+        context_length=32_768,
+        dimensions=256,
+        capabilities=("embedding",),
+    )
+    selected_profile = ModelProfile(
+        role="embedding",
+        model="embedding-a",
+        digest="sha256:selected-embedding",
+        context_length=32_768,
+        dimensions=256,
+        capabilities=("embedding",),
+    )
+    generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:candidate-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    runtime = SimpleNamespace(
+        active_provider="lmstudio",
+        candidate_model="candidate-a",
+        decision_model="decision-a",
+        generation_profile=generation_profile,
+        decision_profile=decision_profile,
+        embedding_profile=selected_profile,
+        readiness=ReadinessReport(
+            ready=True,
+            provider="lmstudio",
+            profiles=(readiness_profile, generation_profile, decision_profile),
+            selected_models=RequiredModels(
+                embedding="embedding-a",
+                decision="decision-a",
+                generation="candidate-a",
+            ),
+        ),
+        selected_profile=lambda role: {
+            "generation": generation_profile,
+            "decision": decision_profile,
+            "embedding": selected_profile,
+        }.get(role),
+    )
+
+    assert _runtime_readiness_configuration(runtime) is None
+
+
 def test_runtime_model_digest_prefers_current_readiness_profile() -> None:
     from file_tagger.tag_suggestion import _runtime_model_digest
 

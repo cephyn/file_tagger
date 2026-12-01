@@ -947,16 +947,62 @@ def _runtime_readiness_configuration(
     embedding_profile = _runtime_embedding_profile(runtime)
     candidate_digest = _runtime_model_digest(runtime, "generation")
     decision_digest = _runtime_model_digest(runtime, "decision")
-    for role, model in (
-        ("generation", candidate_model),
-        ("decision", decision_model),
+    for role, model, selected_digest in (
+        ("generation", candidate_model, candidate_digest),
+        ("decision", decision_model, decision_digest),
     ):
-        authoritative_digests = _runtime_authoritative_profile_digests(
+        authoritative_profiles = _runtime_authoritative_profile_sources(
             runtime,
             role,
-            model,
         )
-        if len(authoritative_digests) > 1:
+        if not authoritative_profiles:
+            continue
+        authoritative_digests = []
+        for profile in authoritative_profiles:
+            if (
+                not isinstance(profile.digest, str)
+                or not profile.digest.strip()
+                or profile.model != model
+            ):
+                return None
+            authoritative_digests.append(profile.digest.strip())
+        if len(set(authoritative_digests)) != 1:
+            return None
+        if (
+            not isinstance(selected_digest, str)
+            or not selected_digest.strip()
+            or selected_digest.strip() != authoritative_digests[0]
+        ):
+            return None
+    if embedding_profile is not None:
+        authoritative_profiles = _runtime_authoritative_profile_sources(
+            runtime,
+            "embedding",
+        )
+        if authoritative_profiles:
+            authoritative_digests = []
+            for profile in authoritative_profiles:
+                if (
+                    not isinstance(profile.digest, str)
+                    or not profile.digest.strip()
+                    or profile.model != embedding_profile.model
+                ):
+                    return None
+                authoritative_digests.append(profile.digest.strip())
+            if len(set(authoritative_digests)) != 1:
+                return None
+            if (
+                not isinstance(embedding_profile.digest, str)
+                or not embedding_profile.digest.strip()
+                or embedding_profile.digest.strip() != authoritative_digests[0]
+            ):
+                return None
+    else:
+        authoritative_profiles = _runtime_authoritative_profile_sources(
+            runtime,
+            "embedding",
+        )
+        if authoritative_profiles:
             return None
     return (
         candidate_model,
@@ -984,6 +1030,54 @@ def _runtime_provider(runtime: Any | None) -> str | None:
     if candidate_model == "gemini-4-hydrogen":
         return "gemini"
     return None
+
+
+def _runtime_authoritative_profile_sources(
+    runtime: Any | None,
+    role: str,
+) -> tuple[ModelProfile, ...]:
+    if runtime is None:
+        return ()
+
+    profiles: list[ModelProfile] = []
+
+    report = getattr(runtime, "readiness", _MISSING_RUNTIME_VALUE)
+    if report is not _MISSING_RUNTIME_VALUE and report is not None:
+        selected_profile = getattr(report, "selected_profile", None)
+        if callable(selected_profile):
+            try:
+                profile = selected_profile(role)
+            except (TypeError, ValueError):
+                profile = None
+            if (
+                isinstance(profile, ModelProfile)
+                and profile.role == role
+            ):
+                profiles.append(profile)
+
+    selected_profile = getattr(runtime, "selected_profile", None)
+    if callable(selected_profile):
+        try:
+            profile = selected_profile(role)
+        except (TypeError, ValueError):
+            profile = None
+        if (
+            isinstance(profile, ModelProfile)
+            and profile.role == role
+        ):
+            profiles.append(profile)
+
+    property_names = {
+        "generation": ("generation_profile", "candidate_profile"),
+        "decision": ("decision_profile",),
+        "embedding": ("embedding_profile",),
+    }.get(role, ())
+    for property_name in property_names:
+        profile = getattr(runtime, property_name, _MISSING_RUNTIME_VALUE)
+        if isinstance(profile, ModelProfile) and profile.role == role:
+            profiles.append(profile)
+
+    return tuple(profiles)
 
 
 def _runtime_authoritative_profile_digests(
