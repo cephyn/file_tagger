@@ -127,6 +127,52 @@ def test_provider_selector_and_role_labels(qtbot) -> None:
     assert dialog.model_selectors["embedding"].itemText(0) == "embedding-key"
 
 
+def test_saved_models_missing_from_catalog_remain_selected_for_all_roles(qtbot) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "missing-generation",
+        "decision": "missing-decision",
+        "embedding": "missing-embedding",
+    }
+    report = lmstudio_report().model_copy(
+        update={
+            "available_models": (
+                LocalModelChoice(
+                    role="generation",
+                    model="live-generation",
+                    display_name="Live Generation",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="decision",
+                    model="live-decision",
+                    display_name="Live Decision",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="embedding",
+                    model="live-embedding",
+                    display_name="Live Embedding",
+                    loaded=True,
+                ),
+            ),
+        }
+    )
+
+    dialog = AIProviderSettingsDialog(report, config=config)
+    qtbot.addWidget(dialog)
+
+    expected = {
+        "generation": "missing-generation",
+        "decision": "missing-decision",
+        "embedding": "missing-embedding",
+    }
+    for role, model in expected.items():
+        selector = dialog.model_selectors[role]
+        assert selector.currentText() == f"{model} (load required)"
+        assert selector.findText(f"{model} (load required)") >= 0
+
+
 def test_missing_decision_catalog_disables_only_decision(qtbot) -> None:
     report = lmstudio_report().model_copy(
         update={
@@ -319,7 +365,7 @@ def test_lmstudio_refresh_polls_draft_url_without_applying_provider(
 
     dialog.refresh()
     qtbot.waitUntil(
-        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
         timeout=5000,
     )
 
@@ -362,7 +408,7 @@ def test_refresh_passes_clear_flags_without_persisting(qtbot, monkeypatch) -> No
     dialog.clear_lmstudio_token_button.click()
     dialog.refresh()
     qtbot.waitUntil(
-        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
         timeout=5000,
     )
     assert applied == []
@@ -695,7 +741,29 @@ def test_lmstudio_catalog_choices_and_defaults_use_alphabetical_order(
     )
     patch_lmstudio_catalog(monkeypatch, catalog)
 
-    dialog = AIProviderSettingsDialog(lmstudio_report(), refresh_provider=object())
+    report = lmstudio_report().model_copy(
+        update={
+            "available_models": tuple(
+                LocalModelChoice(
+                    role={
+                        "llm": "generation",
+                        "decision": "decision",
+                        "embedding": "embedding",
+                    }[model.type],
+                    model=model.key,
+                    display_name=model.display_name,
+                    loaded=bool(model.loaded_instances),
+                )
+                for model in catalog
+            ),
+            "selected_models": RequiredModels(
+                generation="zeta-llm",
+                decision="zeta-decision",
+                embedding="zeta-embedding",
+            ),
+        }
+    )
+    dialog = AIProviderSettingsDialog(report, refresh_provider=object())
     qtbot.addWidget(dialog)
     dialog.refresh()
 
@@ -714,12 +782,12 @@ def test_lmstudio_catalog_choices_and_defaults_use_alphabetical_order(
         assert [
             selector.itemText(index) for index in range(selector.count())
         ] == choices
-        assert selector.currentText() == choices[0]
+        assert selector.currentText() == choices[-1]
 
     assert dialog.lmstudio_refresh_detail.text() == (
-        "Inference: alpha-llm\n"
-        "Decision: alpha-decision\n"
-        "Embedding: alpha-embedding"
+        "Inference: zeta-llm\n"
+        "Decision: zeta-decision\n"
+        "Embedding: zeta-embedding"
     )
 
 
@@ -964,14 +1032,14 @@ def test_lmstudio_refresh_empty_catalog_is_visible(qtbot, monkeypatch) -> None:
 
     dialog.refresh()
     qtbot.waitUntil(
-        lambda: dialog.lmstudio_catalog_status.text() == "0 compatible model choices",
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
         timeout=5000,
     )
 
     assert dialog.refresh_button.text() == "Refresh"
     assert dialog.refresh_button.isEnabled()
     assert dialog.lmstudio_status.text() == "Available"
-    assert dialog.lmstudio_catalog_status.text() == "0 compatible model choices"
+    assert dialog.lmstudio_catalog_status.text() == "3 compatible model choices"
 
 
 def test_gemini_refresh_does_not_use_lmstudio_pending_ui(qtbot) -> None:
@@ -1195,7 +1263,7 @@ def test_lmstudio_refresh_without_provider_polls_catalog_and_restores_save(
 
     dialog.refresh()
     qtbot.waitUntil(
-        lambda: dialog.lmstudio_catalog_status.text() == "1 compatible model choice",
+        lambda: dialog.lmstudio_catalog_status.text() == "3 compatible model choices",
         timeout=5000,
     )
 

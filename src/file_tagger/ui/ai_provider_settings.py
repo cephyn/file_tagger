@@ -360,6 +360,7 @@ class AIProviderSettingsDialog(QDialog):
                                 loaded=False,
                             ),
                         )
+                        saved_models_by_role[role] = saved
 
         for role, selector in self.model_selectors.items():
             selector.blockSignals(True)
@@ -378,11 +379,13 @@ class AIProviderSettingsDialog(QDialog):
                 selector.setEnabled(True)
                 current = saved_models_by_role.get(role)
                 if current is None:
-                    current = (
-                        report.selected_models.as_mapping().get(role)
-                        if report.selected_models is not None
-                        else None
-                    )
+                    current = saved_models_by_role.get(role)
+                    if current is None:
+                        current = (
+                            report.selected_models.as_mapping().get(role)
+                            if report.selected_models is not None
+                            else None
+                        )
                 if isinstance(current, str):
                     idx = selector.findText(current)
                     if idx >= 0:
@@ -603,13 +606,44 @@ class AIProviderSettingsDialog(QDialog):
 
         selected_values: dict[str, str | None] = {}
         draft = dict(self._lmstudio_draft_models or {})
+        if self._config is not None:
+            get_models = getattr(self._config, "get_lmstudio_models", None)
+            if callable(get_models):
+                try:
+                    saved_models = get_models()
+                except Exception:
+                    saved_models = {}
+                if isinstance(saved_models, Mapping):
+                    for role in ("generation", "decision", "embedding"):
+                        saved = saved_models.get(role)
+                        if (
+                            role == "generation"
+                            and not isinstance(saved, str)
+                        ):
+                            saved = saved_models.get("inference")
+                        if isinstance(saved, str) and saved.strip():
+                            saved = saved.strip()
+                            draft.setdefault(role, saved)
         for role in ("generation", "decision", "embedding"):
             role_choices = choices_by_role[role]
             role_choices.sort(key=lambda choice: choice.model)
             saved = draft.get(role)
-            if isinstance(saved, str) and any(
-                choice.model == saved
-                for choice in role_choices
+            if (
+                isinstance(saved, str)
+                and saved
+                and not any(choice.model == saved for choice in role_choices)
+            ):
+                choice = LocalModelChoice(
+                    role=role,
+                    model=saved,
+                    display_name=saved,
+                    loaded=False,
+                )
+                role_choices.append(choice)
+                choices.append(choice)
+                selected_values[role] = saved
+            elif isinstance(saved, str) and any(
+                choice.model == saved for choice in role_choices
             ):
                 selected_values[role] = saved
             elif role_choices:
@@ -732,6 +766,12 @@ class AIProviderSettingsDialog(QDialog):
             index = selector.findText(model)
             if index < 0:
                 index = selector.findText(f"{model} (load required)")
+            if index < 0:
+                selector.blockSignals(True)
+                selector.addItem(f"{model} (load required)")
+                index = selector.findText(f"{model} (load required)")
+                selector.setEnabled(True)
+                selector.blockSignals(False)
             if index >= 0:
                 selector.blockSignals(True)
                 selector.setCurrentIndex(index)
@@ -1202,6 +1242,36 @@ class AIProviderSettingsDialog(QDialog):
         for choice in report.available_models:
             if choice.role in choices:
                 choices[choice.role].append(choice)
+
+        saved_models_by_role: dict[str, str] = {}
+        if self._config is not None:
+            get_models = getattr(self._config, "get_lmstudio_models", None)
+            if callable(get_models):
+                try:
+                    saved_models = get_models()
+                except Exception:
+                    saved_models = {}
+                if isinstance(saved_models, Mapping):
+                    for role in ("generation", "decision", "embedding"):
+                        saved = saved_models.get(role)
+                        if role == "generation" and not isinstance(saved, str):
+                            saved = saved_models.get("inference")
+                        if not isinstance(saved, str) or not saved.strip():
+                            continue
+                        saved = saved.strip()
+                        if not any(
+                            choice.model == saved for choice in choices[role]
+                        ):
+                            choices[role].insert(
+                                0,
+                                LocalModelChoice(
+                                    role=role,
+                                    model=saved,
+                                    display_name=saved,
+                                    loaded=False,
+                                ),
+                            )
+                        saved_models_by_role[role] = saved
 
         for role, selector in self.model_selectors.items():
             selector.blockSignals(True)
