@@ -25,6 +25,7 @@ class CachedTagRecommendations(DomainRecord):
     extraction_version: str | None = Field(default=None, min_length=1)
     candidate_model_digest: str | None = Field(default=None, min_length=1)
     decision_model_digest: str | None = Field(default=None, min_length=1)
+    embedding_model_digest: str | None = Field(default=None, min_length=1)
     candidate_set_digest: str | None = Field(default=None, min_length=1)
     max_candidates: int | None = Field(default=None, gt=0)
     confirmation_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -94,6 +95,7 @@ class TagRecommendationCache(Protocol):
         extraction_version: str | None = None,
         candidate_model_digest: str | None = None,
         decision_model_digest: str | None = None,
+        embedding_model_digest: str | None = None,
         candidate_set_digest: str | None = None,
         max_candidates: int | None = None,
         confirmation_threshold: float | None = None,
@@ -117,6 +119,7 @@ class InMemoryTagRecommendationCache:
         extraction_version: str | None = None,
         candidate_model_digest: str | None = None,
         decision_model_digest: str | None = None,
+        embedding_model_digest: str | None = None,
         candidate_set_digest: str | None = None,
         max_candidates: int | None = None,
         confirmation_threshold: float | None = None,
@@ -134,6 +137,7 @@ class InMemoryTagRecommendationCache:
                 extraction_version=extraction_version,
                 candidate_model_digest=candidate_model_digest,
                 decision_model_digest=decision_model_digest,
+                embedding_model_digest=embedding_model_digest,
                 candidate_set_digest=candidate_set_digest,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
@@ -166,6 +170,7 @@ class DatabaseTagRecommendationCache:
         extraction_version: str | None = None,
         candidate_model_digest: str | None = None,
         decision_model_digest: str | None = None,
+        embedding_model_digest: str | None = None,
         candidate_set_digest: str | None = None,
         max_candidates: int | None = None,
         confirmation_threshold: float | None = None,
@@ -220,9 +225,15 @@ class DatabaseTagRecommendationCache:
         if payload is None:
             return None
         try:
-            return CachedTagRecommendations.model_validate(payload)
+            stored = CachedTagRecommendations.model_validate(payload)
         except (TypeError, ValueError):
             return None
+        if (
+            embedding_model_digest is not None
+            and stored.embedding_model_digest != embedding_model_digest
+        ):
+            return None
+        return stored
 
     def store(self, stored: CachedTagRecommendations) -> None:
         file_id = self._resolve_file_id(stored)
@@ -351,6 +362,7 @@ def _same_identity(
             == right.effective_candidate_model_digest,
             left.effective_decision_model_digest
             == right.effective_decision_model_digest,
+            left.embedding_model_digest == right.embedding_model_digest,
             left.candidate_set_digest == right.candidate_set_digest,
             left.max_candidates == right.max_candidates,
             left.confirmation_threshold == right.confirmation_threshold,
@@ -368,6 +380,7 @@ def _matches(
     extraction_version: str | None,
     candidate_model_digest: str | None,
     decision_model_digest: str | None,
+    embedding_model_digest: str | None,
     candidate_set_digest: str | None,
     max_candidates: int | None,
     confirmation_threshold: float | None,
@@ -394,6 +407,9 @@ def _matches(
             return False
     if selected_decision is not None:
         if stored.effective_decision_model_digest != selected_decision:
+            return False
+    if embedding_model_digest is not None:
+        if stored.embedding_model_digest != embedding_model_digest:
             return False
     if candidate_set_digest is not None:
         if stored.candidate_set_digest != candidate_set_digest:

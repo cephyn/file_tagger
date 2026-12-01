@@ -42,6 +42,7 @@ from file_tagger.tagging.candidate_service import (
     _candidate_set_digest,
     _embed_document_query,
     _generate_candidates,
+    _model_digest,
     _split_document_state_text,
     recommend_tags,
     recommend_tags_async,
@@ -2039,6 +2040,66 @@ def test_runtime_helpers_do_not_fall_back_to_stale_readiness_report() -> None:
     assert _runtime_selected_model(runtime, "decision") is None
 
 
+def test_runtime_model_digest_prefers_current_readiness_profile() -> None:
+    from file_tagger.tag_suggestion import _runtime_model_digest
+
+    stale_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:stale-candidate",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    current_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:current-candidate",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    runtime = SimpleNamespace(
+        candidate_model="candidate-a",
+        generation_profile=stale_profile,
+        decision_model=None,
+        decision_profile=None,
+        readiness=ReadinessReport(
+            ready=True,
+            provider="lmstudio",
+            profiles=(current_profile,),
+            selected_models=RequiredModels(generation="candidate-a"),
+        ),
+    )
+
+    assert (
+        _runtime_model_digest(runtime, "generation")
+        == "sha256:current-candidate"
+    )
+
+
+def test_lmstudio_model_digest_rejects_profile_for_different_model() -> None:
+    class MismatchedLMStudioGateway:
+        provider = "lmstudio"
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role=role,
+                model="different-model",
+                digest="sha256:fresh-but-mismatched",
+                context_length=32_768,
+                capabilities=("completion",),
+            )
+
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(
+            _model_digest(
+                MismatchedLMStudioGateway(),
+                role="generation",
+                model="selected-model",
+                digest="sha256:stale-selected",
+            )
+        )
+
+
 def test_runtime_profiles_pass_candidate_and_decision_digests_to_candidate_service(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2616,6 +2677,7 @@ def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
         extraction_version="tag-v1",
         candidate_model_digest="candidate-digest",
         decision_model_digest="decision-digest",
+        embedding_model_digest="sha256:embedding",
         candidate_set_digest="catalog-digest",
         max_candidates=24,
         confirmation_threshold=0.7,
@@ -2748,7 +2810,9 @@ def test_lmstudio_generation_profile_digest_is_resolved_outside_role_batch() -> 
 
     assert result.decisions
     assert events[0] == ("profile", "generation:candidate-key")
-    assert events[1] == ("generation_enter", "candidate-key")
+    assert events.index(("profile", "generation:candidate-key")) < events.index(
+        ("generation_enter", "candidate-key")
+    )
     assert candidate_gateway.chat_calls == 1
     assert events.index(("generation_exit", "candidate-key")) < events.index(
         ("decision", "decision-key")

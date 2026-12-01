@@ -259,6 +259,11 @@ async def recommend_tags_async(
                 extraction_version=extraction_version,
                 candidate_model_digest=resolved_candidate_digest,
                 decision_model_digest=resolved_decision_digest,
+                embedding_model_digest=(
+                    embedding_profile.digest
+                    if embedding_profile is not None
+                    else None
+                ),
                 candidate_set_digest=None,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
@@ -302,6 +307,11 @@ async def recommend_tags_async(
                 extraction_version=extraction_version,
                 candidate_model_digest=resolved_candidate_digest,
                 decision_model_digest=resolved_decision_digest,
+                embedding_model_digest=(
+                    embedding_profile.digest
+                    if embedding_profile is not None
+                    else None
+                ),
                 candidate_set_digest=None,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
@@ -367,6 +377,11 @@ async def recommend_tags_async(
                 candidate_model_digest=resolved_candidate_digest,
                 decision_model_digest=resolved_decision_digest,
                 candidate_set_digest=candidate_set_digest,
+                embedding_model_digest=(
+                    embedding_profile.digest
+                    if embedding_profile is not None
+                    else None
+                ),
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
             )
@@ -446,6 +461,11 @@ async def recommend_tags_async(
             extraction_version=extraction_version,
             candidate_model_digest=resolved_candidate_digest,
             decision_model_digest=resolved_decision_digest,
+            embedding_model_digest=(
+                embedding_profile.digest
+                if embedding_profile is not None
+                else None
+            ),
             candidate_set_digest=candidate_set_digest,
             max_candidates=max_candidates,
             confirmation_threshold=confirmation_threshold,
@@ -565,10 +585,16 @@ async def _model_digest(
     model: str,
     digest: str | None,
 ) -> str:
-    if digest is not None and digest.strip():
+    provider = getattr(gateway, "provider", None)
+    lmstudio_profile = (
+        isinstance(provider, str) and provider.strip().casefold() == "lmstudio"
+    )
+    if digest is not None and digest.strip() and not lmstudio_profile:
         return digest.strip()
     profile_method = getattr(gateway, "model_profile", None)
     if profile_method is None:
+        if lmstudio_profile and digest is not None and digest.strip():
+            return digest.strip()
         raise ValueError(
             f"A {role} model digest is required when the gateway cannot provide one."
         )
@@ -578,6 +604,20 @@ async def _model_digest(
             profile = ModelProfile.model_validate(profile)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"The {role} model profile is invalid.") from exc
+    if profile.role != role:
+        raise ValueError(
+            f"The fresh {role} profile does not match the selected role."
+        )
+    if profile.model != model:
+        raise ValueError(
+            f"The fresh {role} profile does not match selected model {model!r}."
+        )
+    if lmstudio_profile and (
+        digest is not None
+        and digest.strip()
+        and profile.digest != digest.strip()
+    ):
+        return profile.digest
     return profile.digest
 
 

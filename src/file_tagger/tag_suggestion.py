@@ -514,6 +514,11 @@ class TagSuggester:
                 file_path=canonical_path,
                 force_refresh=force_refresh,
                 embedding_profile=embedding_profile,
+                embedding_model_digest=(
+                    embedding_profile.digest
+                    if embedding_profile is not None
+                    else None
+                ),
                 cost_confirmed=cost_confirmed,
                 existing_tags=_existing_tag_names(
                     self.db_session if self.db_session is not None else search_session
@@ -760,6 +765,10 @@ def _runtime_provider(runtime: Any | None) -> str | None:
     provider = getattr(runtime, "provider", None)
     if isinstance(provider, str) and provider.strip():
         return provider.strip().casefold()
+    report = getattr(runtime, "readiness", None)
+    report_provider = getattr(report, "provider", None)
+    if isinstance(report_provider, str) and report_provider.strip():
+        return report_provider.strip().casefold()
     candidate_model = getattr(runtime, "candidate_model", None)
     if candidate_model == "gemini-4-hydrogen":
         return "gemini"
@@ -779,6 +788,47 @@ def _lmstudio_embedding_role_batch(
 
 def _runtime_embedding_profile(runtime: Any | None) -> ModelProfile | None:
     if runtime is None:
+        return None
+    runtime_profile = getattr(
+        runtime,
+        "embedding_profile",
+        _MISSING_RUNTIME_VALUE,
+    )
+    if _runtime_provider(runtime) == "lmstudio":
+        if (
+            runtime_profile is not _MISSING_RUNTIME_VALUE
+            and runtime_profile is None
+        ):
+            return None
+        report = getattr(runtime, "readiness", None)
+        if report is not None:
+            profile = report.selected_profile("embedding")
+            if profile is not None:
+                if not isinstance(profile, ModelProfile):
+                    raise ValueError("The active embedding profile is invalid.")
+                if profile.dimensions not in {256, 512, 768}:
+                    raise ValueError(
+                        "The active embedding profile does not support modern search."
+                    )
+                if (
+                    runtime_profile is not _MISSING_RUNTIME_VALUE
+                    and runtime_profile is not None
+                    and isinstance(runtime_profile, ModelProfile)
+                    and runtime_profile.model != profile.model
+                ):
+                    return None
+                return profile
+        if (
+            runtime_profile is not _MISSING_RUNTIME_VALUE
+            and runtime_profile is not None
+        ):
+            if not isinstance(runtime_profile, ModelProfile):
+                raise ValueError("The active embedding profile is invalid.")
+            if runtime_profile.dimensions not in {256, 512, 768}:
+                raise ValueError(
+                    "The active embedding profile does not support modern search."
+                )
+            return runtime_profile
         return None
     profile = getattr(
         runtime,
@@ -805,6 +855,31 @@ def _runtime_embedding_profile(runtime: Any | None) -> ModelProfile | None:
 def _runtime_selected_model(runtime: Any | None, role: str) -> str | None:
     if runtime is None:
         return None
+    if _runtime_provider(runtime) == "lmstudio":
+        report = getattr(runtime, "readiness", None)
+        if report is not None:
+            profile = report.selected_profile(role)
+            if profile is None:
+                return None
+            property_name = {
+                "generation": "candidate_model",
+                "decision": "decision_model",
+            }.get(role)
+            if property_name is not None:
+                selected_model = getattr(
+                    runtime,
+                    property_name,
+                    _MISSING_RUNTIME_VALUE,
+                )
+                if (
+                    selected_model is not _MISSING_RUNTIME_VALUE
+                    and selected_model is not None
+                    and isinstance(selected_model, str)
+                    and selected_model.strip()
+                    and profile.model != selected_model
+                ):
+                    return None
+            return profile.model
     property_name = {
         "generation": "candidate_model",
         "decision": "decision_model",
@@ -831,6 +906,34 @@ def _runtime_selected_model(runtime: Any | None, role: str) -> str | None:
 def _runtime_model_digest(runtime: Any | None, role: str) -> str | None:
     if runtime is None:
         return None
+    if _runtime_provider(runtime) == "lmstudio":
+        report = getattr(runtime, "readiness", None)
+        if report is None:
+            return None
+        profile = report.selected_profile(role)
+        if profile is None:
+            return None
+        if not isinstance(profile, ModelProfile):
+            raise ValueError(f"The active {role} profile is invalid.")
+        model_property_name = {
+            "generation": "candidate_model",
+            "decision": "decision_model",
+        }.get(role)
+        if model_property_name is not None:
+            selected_model = getattr(
+                runtime,
+                model_property_name,
+                _MISSING_RUNTIME_VALUE,
+            )
+            if (
+                selected_model is not _MISSING_RUNTIME_VALUE
+                and selected_model is not None
+                and isinstance(selected_model, str)
+                and selected_model.strip()
+                and profile.model != selected_model
+            ):
+                return None
+        return profile.digest
     model_property_name = {
         "generation": "candidate_model",
         "decision": "decision_model",
@@ -943,6 +1046,7 @@ class _LegacyTagRecommendationCache:
         extraction_version: str | None = None,
         candidate_model_digest: str | None = None,
         decision_model_digest: str | None = None,
+        embedding_model_digest: str | None = None,
         candidate_set_digest: str | None = None,
         max_candidates: int | None = None,
         confirmation_threshold: float | None = None,
@@ -969,6 +1073,7 @@ class _LegacyTagRecommendationCache:
             (extraction_version, stored.extraction_version),
             (selected_candidate, stored.effective_candidate_model_digest),
             (selected_decision, stored.effective_decision_model_digest),
+            (embedding_model_digest, stored.embedding_model_digest),
             (candidate_set_digest, stored.candidate_set_digest),
             (max_candidates, stored.max_candidates),
             (confirmation_threshold, stored.confirmation_threshold),
