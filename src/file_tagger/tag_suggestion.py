@@ -947,6 +947,17 @@ def _runtime_readiness_configuration(
     embedding_profile = _runtime_embedding_profile(runtime)
     candidate_digest = _runtime_model_digest(runtime, "generation")
     decision_digest = _runtime_model_digest(runtime, "decision")
+    for role, model in (
+        ("generation", candidate_model),
+        ("decision", decision_model),
+    ):
+        authoritative_digests = _runtime_authoritative_profile_digests(
+            runtime,
+            role,
+            model,
+        )
+        if len(authoritative_digests) > 1:
+            return None
     return (
         candidate_model,
         decision_model,
@@ -983,15 +994,24 @@ def _runtime_authoritative_profile_digests(
     if runtime is None:
         return ()
 
+    digests: list[str] = []
+
     report = getattr(runtime, "readiness", _MISSING_RUNTIME_VALUE)
     if report is not _MISSING_RUNTIME_VALUE:
         if report is not None:
             selected_profile = getattr(report, "selected_profile", None)
             if callable(selected_profile):
-                profile = selected_profile(role)
-                if isinstance(profile, ModelProfile) and profile.model == model:
-                    return (profile.digest,)
-                return ()
+                try:
+                    profile = selected_profile(role)
+                except (TypeError, ValueError):
+                    profile = None
+                if (
+                    isinstance(profile, ModelProfile)
+                    and profile.model == model
+                    and isinstance(profile.digest, str)
+                    and profile.digest.strip()
+                ):
+                    digests.append(profile.digest)
 
     selected_profile = getattr(runtime, "selected_profile", None)
     if callable(selected_profile):
@@ -999,31 +1019,30 @@ def _runtime_authoritative_profile_digests(
             profile = selected_profile(role)
         except (TypeError, ValueError):
             profile = None
-        if isinstance(profile, ModelProfile) and profile.model == model:
-            return (profile.digest,)
-        return ()
+        if (
+            isinstance(profile, ModelProfile)
+            and profile.model == model
+            and isinstance(profile.digest, str)
+            and profile.digest.strip()
+        ):
+            digests.append(profile.digest)
 
     property_names = {
         "generation": ("generation_profile", "candidate_profile"),
         "decision": ("decision_profile",),
         "embedding": ("embedding_profile",),
     }.get(role, ())
-    if property_names:
-        profile_values = tuple(
-            getattr(runtime, name, _MISSING_RUNTIME_VALUE)
-            for name in property_names
-        )
-        digests: list[str] = []
-        for profile in profile_values:
-            if (
-                isinstance(profile, ModelProfile)
-                and profile.model == model
-                and isinstance(profile.digest, str)
-                and profile.digest.strip()
-            ):
-                digests.append(profile.digest)
-        return tuple(dict.fromkeys(digests))
-    return ()
+    for property_name in property_names:
+        profile = getattr(runtime, property_name, _MISSING_RUNTIME_VALUE)
+        if (
+            isinstance(profile, ModelProfile)
+            and profile.model == model
+            and isinstance(profile.digest, str)
+            and profile.digest.strip()
+        ):
+            digests.append(profile.digest)
+
+    return tuple(dict.fromkeys(digests))
 
 
 def _lmstudio_embedding_role_batch(

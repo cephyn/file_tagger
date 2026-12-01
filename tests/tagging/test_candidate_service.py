@@ -1893,6 +1893,107 @@ def test_production_tag_suggester_rejects_snapshot_profile_digest_changes(
     assert gateway.decision_calls == []
 
 
+def test_production_tag_suggester_rejects_snapshot_when_selected_profile_digest_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "selected-profile-digest.txt"
+    source.write_text("selected profile digest", encoding="utf-8")
+
+    old_generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:old-candidate",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    old_decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:old-decision",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    old_report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(old_generation_profile, old_decision_profile),
+        selected_models=RequiredModels(
+            embedding=None,
+            decision="decision-a",
+            generation="candidate-a",
+        ),
+    )
+    stale_snapshot = ReadinessSnapshot(
+        report=old_report,
+        provider="lmstudio",
+        provider_generation=7,
+        selection_generation=11,
+    )
+
+    new_generation_profile = old_generation_profile.model_copy(
+        update={"digest": "sha256:new-candidate"}
+    )
+    new_decision_profile = old_decision_profile.model_copy(
+        update={"digest": "sha256:new-decision"}
+    )
+
+    class ChangedSelectedProfileRuntime:
+        session_factory = factory
+        readiness_snapshot = stale_snapshot
+        readiness = old_report
+        candidate_model = "candidate-a"
+        decision_model = "decision-a"
+        embedding_profile = None
+        active_provider = "lmstudio"
+        provider_generation = 7
+        lmstudio_selections_generation = 11
+
+        def selected_profile(self, role: str) -> ModelProfile | None:
+            if role == "generation":
+                return new_generation_profile
+            if role == "decision":
+                return new_decision_profile
+            return None
+
+        def start_readiness(self) -> None:
+            raise AssertionError("stale selected-profile digests must not start refresh")
+
+        def wait_for_readiness(self, timeout_seconds: float) -> ReadinessReport:
+            del timeout_seconds
+            raise AssertionError("stale selected-profile digests must not wait or refresh")
+
+    class CacheLookupMustNotRun(InMemoryTagRecommendationCache):
+        def lookup(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError(
+                "stale selected-profile digest must be rejected before cache lookup"
+            )
+
+    runtime = ChangedSelectedProfileRuntime()
+    gateway = FakeGateway(["must-not-infer"])
+
+    with pytest.raises(
+        ValueError,
+        match="stale|incomplete|digest",
+    ):
+        TagSuggester(
+            SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+            gateway=gateway,
+            cache=CacheLookupMustNotRun(),
+            modern_runtime=runtime,
+        ).recommend_tags_for_file(str(source))
+
+    assert gateway.chat_calls == []
+    assert gateway.decision_calls == []
+
+
 def test_production_tag_suggester_ready_snapshot_does_not_wait(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2566,6 +2667,37 @@ def test_runtime_helpers_do_not_fall_back_to_stale_readiness_report() -> None:
     assert _runtime_embedding_profile(runtime) is None
     assert _runtime_selected_model(runtime, "generation") is None
     assert _runtime_selected_model(runtime, "decision") is None
+
+
+def test_snapshotless_runtime_rejects_mixed_explicit_profile_sources() -> None:
+    from file_tagger.tag_suggestion import _runtime_readiness_configuration
+
+    explicit_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:explicit-old",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    selected_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:selected-new",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    runtime = SimpleNamespace(
+        active_provider="lmstudio",
+        candidate_model="candidate-a",
+        decision_model="decision-a",
+        generation_profile=explicit_profile,
+        decision_profile=None,
+        selected_profile=lambda role: (
+            selected_profile if role == "generation" else None
+        ),
+    )
+
+    assert _runtime_readiness_configuration(runtime) is None
 
 
 def test_runtime_model_digest_prefers_current_readiness_profile() -> None:
