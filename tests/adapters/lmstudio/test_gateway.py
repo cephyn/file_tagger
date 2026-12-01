@@ -128,6 +128,127 @@ def test_idle_residency_reuses_same_owned_model_without_second_load(
     asyncio.run(gateway.close())
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_reused_role_batch_failure_and_cancellation_unload_owned_instance(
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded=False,
+    )
+    gateway = LMStudioGateway(idle_timeout_seconds=60.0)
+    loads: list[str] = []
+    unloads: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        loads.append(model_key)
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        unloads.append(instance_id)
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.role_batch("llm-key"):
+            pass
+        async with gateway.role_batch("llm-key"):
+            if cancelled:
+                raise asyncio.CancelledError()
+            raise RuntimeError("operation failed")
+
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(exercise())
+    else:
+        with pytest.raises(RuntimeError, match="operation failed"):
+            asyncio.run(exercise())
+
+    assert loads == ["llm-key"]
+    assert unloads == ["owned-instance"]
+    asyncio.run(gateway.close())
+    assert unloads == ["owned-instance"]
+
+
+def test_cross_model_unload_failure_preserves_residency_for_close_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    embedding = LMStudioModel(
+        key="embedding-key",
+        display_name="Embedding",
+        type="embedding",
+        loaded=False,
+    )
+    llm = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+        loaded=False,
+    )
+    gateway = LMStudioGateway(idle_timeout_seconds=60.0)
+    unload_attempts: list[str] = []
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (embedding, llm)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        return {
+            "status": "loaded",
+            "instance_id": f"owned-{model_key}",
+        }
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        unload_attempts.append(instance_id)
+        if len(unload_attempts) <= 2:
+            raise LMStudioUnavailableError("unload failed")
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key"):
+            pass
+
+        with pytest.raises(LMStudioUnavailableError, match="unload failed"):
+            async with gateway.role_batch("llm-key"):
+                pytest.fail("different-model operation must not run after unload failure")
+
+        with LMStudioGateway._owned_residency_lock:
+            residency = LMStudioGateway._owned_residency
+            assert residency is not None
+            assert residency.instance_id == "owned-embedding-key"
+            assert residency.model_key == "embedding-key"
+
+        await gateway.close()
+        with LMStudioGateway._owned_residency_lock:
+            residency = LMStudioGateway._owned_residency
+            assert residency is not None
+            assert residency.instance_id == "owned-embedding-key"
+
+        await gateway.close()
+
+    asyncio.run(exercise())
+
+    assert unload_attempts == [
+        "owned-embedding-key",
+        "owned-embedding-key",
+        "owned-embedding-key",
+    ]
+
+
 def test_idle_residency_swaps_owned_model_before_loading_replacement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

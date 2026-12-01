@@ -139,6 +139,9 @@ class _OwnedResidency:
         self.last_used = last_used
         self.generation = generation
         self.timer: threading.Timer | None = None
+        self.unloading = False
+        self.unload_complete: asyncio.Event | None = None
+        self.unload_error: BaseException | None = None
 
 
 def _profile_digest(
@@ -240,15 +243,80 @@ class LMStudioGateway:
         cls._cancel_residency_locked(residency)
         return residency
 
+    @classmethod
+    def _begin_owned_unload_locked(
+        cls,
+        instance_id: str,
+    ) -> tuple[_OwnedResidency | None, bool, asyncio.Event | None]:
+        residency = cls._owned_residency
+        if residency is None or residency.instance_id != instance_id:
+            return None, False, None
+        if residency.unloading:
+            if residency.unload_complete is None:
+                residency.unload_complete = asyncio.Event()
+            return residency, False, residency.unload_complete
+        residency.unloading = True
+        residency.unload_complete = asyncio.Event()
+        residency.unload_error = None
+        timer = residency.timer
+        residency.timer = None
+        if timer is not None:
+            timer.cancel()
+        return residency, True, residency.unload_complete
+
+    @classmethod
+    def _finish_owned_unload_locked(
+        cls,
+        residency: _OwnedResidency,
+        *,
+        success: bool,
+    ) -> None:
+        residency.unloading = False
+        if success:
+            residency.unload_error = None
+            if cls._owned_residency is residency:
+                cls._cancel_residency_locked(residency)
+        if residency.unload_complete is not None:
+            residency.unload_complete.set()
+
     async def _unload_owned_instance_immediately(
         self,
         instance_id: str,
     ) -> None:
         with type(self)._owned_residency_lock:
-            type(self)._remove_residency_for_instance_locked(
-                instance_id
+            residency, should_unload, unload_complete = (
+                type(self)._begin_owned_unload_locked(instance_id)
             )
-        await self.unload_model(instance_id)
+        if not should_unload:
+            if residency is not None:
+                if unload_complete is not None:
+                    await unload_complete.wait()
+                if residency.unload_error is not None:
+                    raise residency.unload_error
+                return
+        try:
+            await self.unload_model(instance_id)
+        except BaseException as exc:
+            if residency is not None:
+                with type(self)._owned_residency_lock:
+                    residency.unload_error = exc
+                    type(self)._finish_owned_unload_locked(
+                        residency,
+                        success=False,
+                    )
+                    if type(self)._owned_residency is residency:
+                        if self.idle_timeout_seconds > 0:
+                            self._arm_residency_timer_locked_with_delay(
+                                residency,
+                                self.idle_timeout_seconds,
+                            )
+            raise
+        if residency is not None:
+            with type(self)._owned_residency_lock:
+                type(self)._finish_owned_unload_locked(
+                    residency,
+                    success=True,
+                )
 
     def _schedule_owned_residency(
         self,
@@ -371,12 +439,42 @@ class LMStudioGateway:
                         remaining,
                     )
                     return
-                type(self)._cancel_residency_locked(current)
+                if current.unloading:
+                    self._arm_residency_timer_locked_with_delay(
+                        current,
+                        min(0.05, max(self.idle_timeout_seconds, 0.01)),
+                    )
+                    return
+                current.unloading = True
+                current.unload_complete = asyncio.Event()
+                current.unload_error = None
+                timer = current.timer
+                current.timer = None
+                if timer is not None:
+                    timer.cancel()
                 gateway = current.gateway
             try:
                 asyncio.run(gateway.unload_model(instance_id))
-            except BaseException:
-                pass
+            except BaseException as exc:
+                with type(self)._owned_residency_lock:
+                    current = type(self)._owned_residency
+                    if current is residency:
+                        current.unloading = False
+                        current.unload_error = exc
+                        if current.unload_complete is not None:
+                            current.unload_complete.set()
+                        self._arm_residency_timer_locked_with_delay(
+                            current,
+                            min(0.05, max(self.idle_timeout_seconds, 0.01)),
+                        )
+            else:
+                with type(self)._owned_residency_lock:
+                    current = type(self)._owned_residency
+                    if current is residency:
+                        type(self)._cancel_residency_locked(current)
+                        residency.unload_error = None
+                        if residency.unload_complete is not None:
+                            residency.unload_complete.set()
         finally:
             type(self)._model_lease_lock.release()
 
@@ -402,10 +500,17 @@ class LMStudioGateway:
         residency.timer = timer
         timer.start()
 
-    def _reuse_owned_residency(self, model_key: str) -> LMStudioModel | None:
+    def _reuse_owned_residency(
+        self,
+        model_key: str,
+    ) -> tuple[LMStudioModel, str] | None:
         with type(self)._owned_residency_lock:
             residency = type(self)._owned_residency
-            if residency is None or residency.model_key != model_key:
+            if (
+                residency is None
+                or residency.unloading
+                or residency.model_key != model_key
+            ):
                 return None
             timer = residency.timer
             residency.timer = None
@@ -422,7 +527,7 @@ class LMStudioGateway:
                     "loaded_instances": ({"id": residency.instance_id},),
                 }
             )
-            return leased_model
+            return leased_model, residency.instance_id
 
     async def _swap_owned_residency_before_load(
         self,
@@ -432,11 +537,13 @@ class LMStudioGateway:
             residency = type(self)._owned_residency
             if residency is None or residency.model_key == requested_model:
                 return
-            type(self)._cancel_residency_locked(residency)
-        try:
-            await residency.gateway.unload_model(residency.instance_id)
-        except BaseException:
-            raise
+        await residency.gateway._unload_residency_immediately(residency)
+
+    async def _unload_residency_immediately(
+        self,
+        residency: _OwnedResidency,
+    ) -> None:
+        await self._unload_owned_instance_immediately(residency.instance_id)
 
     async def _flush_owned_residency(self) -> None:
         await self._acquire_model_lease_lock()
@@ -445,9 +552,10 @@ class LMStudioGateway:
                 residency = type(self)._owned_residency
                 if residency is None:
                     return
-                type(self)._cancel_residency_locked(residency)
             try:
-                await residency.gateway.unload_model(residency.instance_id)
+                await residency.gateway._unload_residency_immediately(
+                    residency
+                )
             except BaseException:
                 pass
         finally:
@@ -532,6 +640,9 @@ class LMStudioGateway:
         async with self._close_lock:
             if not self._closed:
                 await self._flush_owned_residency()
+                with type(self)._owned_residency_lock:
+                    if type(self)._owned_residency is not None:
+                        return
                 close = getattr(
                     self._client,
                     "aclose",
@@ -827,11 +938,13 @@ class LMStudioGateway:
         try:
             reused = self._reuse_owned_residency(requested_model)
             if reused is not None:
-                batch_state = _RoleBatchState(self, reused)
+                reused_model, reused_instance_id = reused
+                owned_instance_id = reused_instance_id
+                batch_state = _RoleBatchState(self, reused_model)
                 batch_token = self._role_batch_owner.set(batch_state)
                 batch_lifetime_token = object()
                 batch_state.begin(batch_lifetime_token, ancestry)
-                yield reused
+                yield reused_model
                 return
 
             await self._swap_owned_residency_before_load(requested_model)
@@ -968,7 +1081,9 @@ class LMStudioGateway:
         try:
             reused = self._reuse_owned_residency(requested_model)
             if reused is not None:
-                yield reused
+                reused_model, reused_instance_id = reused
+                owned_instance_id = reused_instance_id
+                yield reused_model
                 return
 
             await self._swap_owned_residency_before_load(requested_model)
