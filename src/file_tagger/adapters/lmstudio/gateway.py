@@ -730,6 +730,13 @@ class LMStudioGateway:
                 "LM Studio gateway is closing."
             )
 
+    def _reject_acquisition_after_model_lease_lock(self) -> None:
+        try:
+            self._reject_acquisition_during_close()
+        except BaseException:
+            type(self)._model_lease_lock.release()
+            raise
+
     async def close(self) -> None:
         with self._close_lock:
             if self._closed:
@@ -1046,6 +1053,7 @@ class LMStudioGateway:
                 )
 
         await self._acquire_model_lease_lock()
+        self._reject_acquisition_after_model_lease_lock()
         lease_token = object()
         lease_state = _ModelLeaseState()
         with self._model_lease_state_lock:
@@ -1195,6 +1203,7 @@ class LMStudioGateway:
             )
 
         await self._acquire_model_lease_lock()
+        self._reject_acquisition_after_model_lease_lock()
         lease_token = object()
         lease_state = _ModelLeaseState()
         with self._model_lease_state_lock:

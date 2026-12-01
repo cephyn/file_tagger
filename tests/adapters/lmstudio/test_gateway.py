@@ -635,6 +635,91 @@ def test_close_race_rejects_new_acquisitions_before_client_close(
     assert gateway._closed is True
 
 
+@pytest.mark.parametrize("lease_kind", ["role_batch", "model_lease"])
+def test_close_race_rejects_waiting_acquisition_after_lock_release(
+    monkeypatch: pytest.MonkeyPatch,
+    lease_kind: str,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="Test LLM",
+        type="llm",
+        loaded=False,
+    )
+    close_calls: list[str] = []
+    list_calls: list[str] = []
+    load_calls: list[str] = []
+
+    class CloseTrackingClient:
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            del args, kwargs
+            raise AssertionError("waiting acquisition used the LM Studio client")
+
+        async def aclose(self) -> None:
+            close_calls.append("async-close")
+
+    gateway = LMStudioGateway(
+        idle_timeout_seconds=60.0,
+        client=CloseTrackingClient(),
+    )
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        list_calls.append("list")
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        load_calls.append(model_key)
+        return {"status": "loaded", "instance_id": "owned-instance"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        del instance_id
+        return {"status": "unloaded", "instance_id": "owned-instance"}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        assert gateway._model_lease_lock.acquire(blocking=False)
+        lease_context = getattr(gateway, lease_kind)("llm-key")
+        acquisition = asyncio.create_task(lease_context.__aenter__())
+        await asyncio.sleep(0)
+
+        async def no_owned_residency_flush() -> None:
+            return None
+
+        monkeypatch.setattr(
+            gateway,
+            "_flush_owned_residency",
+            no_owned_residency_flush,
+        )
+        close_task = asyncio.create_task(gateway.close())
+        await asyncio.wait_for(close_task, timeout=0.2)
+
+        gateway._model_lease_lock.release()
+        entered = False
+        try:
+            with pytest.raises(
+                LMStudioUnavailableError,
+                match="closing",
+            ):
+                await acquisition
+                entered = True
+        finally:
+            if entered:
+                await lease_context.__aexit__(None, None, None)
+            await asyncio.wait_for(close_task, timeout=0.2)
+
+    asyncio.run(exercise())
+
+    assert gateway._active_model_lease is None
+    assert list_calls == []
+    assert load_calls == []
+    assert close_calls == ["async-close"]
+    assert gateway._closed is True
+
+
 def test_close_is_safe_across_event_loops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
