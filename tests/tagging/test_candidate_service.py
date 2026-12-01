@@ -1438,6 +1438,80 @@ def test_production_tag_suggester_uses_runtime_selected_embedding_profile(
     assert [call["model"] for call in gateway.decision_calls] == ["decision-a"]
 
 
+def test_production_tag_suggester_retries_runtime_readiness_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from file_tagger.tag_suggestion import TagSuggester
+
+    data_dir = tmp_path / "app-data"
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(data_dir))
+    paths = AppPaths.discover()
+    upgrade_database(paths.database)
+    factory = create_session_factory(paths.database)
+    source = tmp_path / "late-readiness.txt"
+    source.write_text("late readiness", encoding="utf-8")
+
+    decision_profile = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    generation_profile = ModelProfile(
+        role="generation",
+        model="candidate-a",
+        digest="sha256:candidate-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+
+    class LateRuntime:
+        session_factory = factory
+        readiness = None
+        embedding_profile = None
+        candidate_model = None
+        decision_model = None
+        unavailable_reason = "modern indexing has not been initialized."
+
+        def __init__(self) -> None:
+            self.start_calls = 0
+
+        def wait_for_readiness(self, timeout_seconds: float) -> None:
+            del timeout_seconds
+
+        def start_readiness(self) -> None:
+            self.start_calls += 1
+            self.candidate_model = generation_profile.model
+            self.decision_model = decision_profile.model
+            self.readiness = ReadinessReport(
+                ready=False,
+                blocked_roles=("indexing", "search"),
+                blocked_model_roles=("embedding",),
+                profiles=(decision_profile, generation_profile),
+                selected_models=RequiredModels(
+                    embedding=None,
+                    decision=decision_profile.model,
+                    generation=generation_profile.model,
+                ),
+            )
+            self.unavailable_reason = ""
+
+    runtime = LateRuntime()
+    gateway = FakeGateway(["generated"])
+
+    result = TagSuggester(
+        SimpleNamespace(get_pdf_extractor=lambda: "accurate"),
+        gateway=gateway,
+        cache=InMemoryTagRecommendationCache(),
+        modern_runtime=runtime,
+    ).recommend_tags_for_file(str(source))
+
+    assert runtime.start_calls == 1
+    assert result.decisions
+
+
 def test_production_tag_suggester_rejects_incomplete_runtime_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -345,15 +345,36 @@ class TagSuggester:
                 )
                 if callable(wait_for_readiness):
                     wait_for_readiness(timeout_seconds=30.0)
+                candidate_model = _runtime_selected_model(
+                    self.modern_runtime,
+                    "generation",
+                )
+                decision_model = _runtime_selected_model(
+                    self.modern_runtime,
+                    "decision",
+                )
+                if candidate_model is None or decision_model is None:
+                    start_readiness = getattr(
+                        self.modern_runtime,
+                        "start_readiness",
+                        None,
+                    )
+                    if callable(start_readiness):
+                        start_readiness()
+                        if callable(wait_for_readiness):
+                            wait_for_readiness(timeout_seconds=30.0)
+                        candidate_model = _runtime_selected_model(
+                            self.modern_runtime,
+                            "generation",
+                        )
+                        decision_model = _runtime_selected_model(
+                            self.modern_runtime,
+                            "decision",
+                        )
+            else:
+                candidate_model = None
+                decision_model = None
             embedding_profile = _runtime_embedding_profile(self.modern_runtime)
-            candidate_model = _runtime_selected_model(
-                self.modern_runtime,
-                "generation",
-            )
-            decision_model = _runtime_selected_model(
-                self.modern_runtime,
-                "decision",
-            )
             if self.modern_runtime is None:
                 service = CandidateService(
                     HybridSearch(

@@ -25,6 +25,7 @@ from ..domain.readiness import (
     ROLE_FEATURES,
     SUPPORTED_EMBEDDING_DIMENSIONS,
 )
+from ..adapters.lmstudio.urls import DEFAULT_LM_STUDIO_BASE_URL
 from ..persistence.models import ModelProfileRecord
 from .benchmarks import BenchmarkResult, run_model_benchmark
 
@@ -45,7 +46,7 @@ class LMStudioReadinessService:
         return (
             base_url
             if isinstance(base_url, str) and base_url
-            else "http://127.0.0.1:1234"
+            else DEFAULT_LM_STUDIO_BASE_URL
         )
 
     @staticmethod
@@ -238,12 +239,149 @@ class LMStudioReadinessService:
 
             selected_values[role] = selected_catalog.key
 
-            if role == "decision" and not selected_catalog.loaded:
-                blocked_model_roles.add(role)
-                instructions.append(
-                    f"Load the selected LM Studio decision model "
-                    f"{selected_catalog.key} in LM Studio, then refresh readiness."
+            if role == "embedding":
+                embedding_candidates = [selected_catalog]
+                embedding_candidates.extend(
+                    candidate
+                    for candidate in role_choices
+                    if candidate.key != selected_catalog.key
                 )
+                successful_profile: ModelProfile | None = None
+                attempted_incompatible: set[str] = set()
+                for candidate in embedding_candidates:
+                    try:
+                        candidate_profile = await self.gateway.model_profile(
+                            "embedding",
+                            candidate.key,
+                        )
+                        embed_method = getattr(self.gateway, "embed", None)
+                        if not callable(embed_method):
+                            raise LMStudioUnavailableError(
+                                "LM Studio embedding operation is unavailable."
+                            )
+                        probed = await embed_method(
+                            candidate.key,
+                            "File Tagger LM Studio embedding readiness probe.",
+                            dimensions=candidate_profile.dimensions,
+                        )
+                    except ModelMissingError:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        missing_models.append(candidate.key)
+                        instructions.append(
+                            f"Select an available LM Studio {role} model in Settings."
+                        )
+                        continue
+                    except ModelIncompatibleError as exc:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        incompatible_models.append(candidate.key)
+                        errors.append(str(exc))
+                        continue
+                    except (
+                        LMStudioUnavailableError,
+                        LMStudioTimeoutError,
+                        LMStudioAuthenticationError,
+                    ) as exc:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        errors.append(str(exc))
+                        continue
+                    except Exception as exc:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        errors.append(
+                            f"{exc.__class__.__name__}: embedding readiness probe failed."
+                        )
+                        continue
+
+                    vectors = tuple(probed) if isinstance(probed, (tuple, list)) else ()
+                    if len(vectors) != 1:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        errors.append(
+                            "LM Studio returned an invalid embedding vector count."
+                        )
+                        continue
+                    vector = vectors[0]
+                    if not isinstance(vector, (tuple, list)):
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        errors.append(
+                            "LM Studio returned an invalid embedding vector."
+                        )
+                        continue
+                    values: list[float] = []
+                    valid = True
+                    for value in vector:
+                        if (
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not math.isfinite(float(value))
+                        ):
+                            valid = False
+                            break
+                        values.append(float(value))
+                    if not valid:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        errors.append(
+                            "LM Studio returned a non-numeric or non-finite embedding vector."
+                        )
+                        continue
+                    probed_dimensions = len(values)
+                    if probed_dimensions not in SUPPORTED_EMBEDDING_DIMENSIONS:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        incompatible_models.append(candidate.key)
+                        attempted_incompatible.add(candidate.key)
+                        errors.append(
+                            f"LM Studio embedding model returned unsupported dimensions "
+                            f"{probed_dimensions}; expected 256, 512, or 768."
+                        )
+                        instructions.append(
+                            "Select a different LM Studio embedding model with "
+                            "256, 512, or 768 dimensions."
+                        )
+                        continue
+                    successful_profile = candidate_profile.model_copy(
+                        update={
+                            "dimensions": probed_dimensions,
+                            "digest": self._profile_digest(
+                                candidate,
+                                "embedding",
+                                probed_dimensions,
+                            ),
+                        }
+                    )
+                    selected_values[role] = candidate.key
+                    blocked_model_roles.discard(role)
+                    missing_roles.discard(role)
+                    if attempted_incompatible:
+                        incompatible_models[:] = [
+                            key
+                            for key in incompatible_models
+                            if key not in attempted_incompatible
+                        ]
+                        errors[:] = [
+                            error
+                            for error in errors
+                            if "embedding model returned unsupported dimensions"
+                            not in error
+                        ]
+                        instructions[:] = [
+                            instruction
+                            for instruction in instructions
+                            if instruction
+                            != "Select a different LM Studio embedding model with "
+                            "256, 512, or 768 dimensions."
+                        ]
+                    break
+
+                if successful_profile is None:
+                    continue
+                profile = successful_profile
+                profiles.append(profile)
                 continue
 
             try:

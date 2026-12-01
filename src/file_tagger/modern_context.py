@@ -5,7 +5,6 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
-import json
 import logging
 import os
 from pathlib import Path
@@ -23,6 +22,7 @@ from .adapters.gemini.gateway import (
     GeminiGateway,
 )
 from .adapters.lmstudio.gateway import LMStudioGateway
+from .adapters.lmstudio.urls import DEFAULT_LM_STUDIO_BASE_URL
 from .adapters.ollama.gateway import OllamaGateway
 from .extraction.docling_adapter import DoclingAdapter
 from .gemini.readiness import GeminiReadinessService
@@ -37,11 +37,10 @@ from .infrastructure.database import (
 )
 from .migration.config_migration import ConfigMigrationReport, migrate_legacy_config
 from .migration.sqlite_migration import LegacyMigrationReport, migrate_legacy_sqlite
-from .ollama.hardware import profile_hardware
+from .ollama.hardware import profile_hardware as profile_hardware
 from .domain.contracts import ModelProfile
-from .domain.errors import ModelRecommendationError
-from .ollama.model_recommender import ModelRecommendation, recommend_models
-from .ollama.readiness import OllamaReadinessService, ReadinessReport, RequiredModels
+from .ollama.model_recommender import ModelRecommendation
+from .ollama.readiness import ReadinessReport, RequiredModels
 from .lmstudio.readiness import LMStudioReadinessService
 from .persistence.models import File, FileTag, Tag
 from .persistence.vector_cleanup import delete_file_embeddings
@@ -114,7 +113,7 @@ class _FreshLMStudioEmbeddingGateway:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:1234",
+        base_url: str = DEFAULT_LM_STUDIO_BASE_URL,
         api_token: str | None = None,
     ) -> None:
         self._base_url = base_url
@@ -169,7 +168,7 @@ class ModernRuntime:
         self._config = config
         self._active_provider = "lmstudio"
         self._gemini_api_key: str | None = None
-        self._lmstudio_base_url = "http://127.0.0.1:1234"
+        self._lmstudio_base_url = DEFAULT_LM_STUDIO_BASE_URL
         self._lmstudio_api_token: str | None = None
         get_provider = getattr(config, "get_ai_provider", None)
         if callable(get_provider):
@@ -453,6 +452,9 @@ class ModernRuntime:
         *,
         lmstudio_base_url: str | None = None,
         lmstudio_api_token: str | None = None,
+        persist: bool = True,
+        clear_gemini_key: bool = False,
+        clear_lmstudio_token: bool = False,
     ) -> Future[ReadinessReport | None]:
         normalized = provider.strip().lower() if isinstance(provider, str) else ""
         if normalized == "ollama":
@@ -460,18 +462,28 @@ class ModernRuntime:
         if normalized not in ("lmstudio", "gemini"):
             raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
 
-        set_provider = getattr(self._config, "set_ai_provider", None)
-        if callable(set_provider) and not set_provider(normalized):
-            raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
+        if persist:
+            set_provider = getattr(self._config, "set_ai_provider", None)
+            if callable(set_provider) and not set_provider(normalized):
+                raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
+
+        lmstudio_token_to_store: str | None = None
+        if clear_lmstudio_token:
+            lmstudio_token_to_store = None
+            if persist:
+                set_token = getattr(self._config, "set_lmstudio_api_token", None)
+                if callable(set_token):
+                    set_token(None)
 
         lmstudio_url_to_store: str | None = None
         if normalized == "lmstudio":
             if isinstance(lmstudio_base_url, str) and lmstudio_base_url.strip():
                 lmstudio_url_to_store = lmstudio_base_url.strip()
-                set_url = getattr(self._config, "set_lmstudio_base_url", None)
-                if callable(set_url):
-                    set_url(lmstudio_url_to_store)
-            else:
+                if persist:
+                    set_url = getattr(self._config, "set_lmstudio_base_url", None)
+                    if callable(set_url):
+                        set_url(lmstudio_url_to_store)
+            elif persist:
                 get_url = getattr(self._config, "get_lmstudio_base_url", None)
                 if callable(get_url):
                     try:
@@ -483,37 +495,59 @@ class ModernRuntime:
                 lmstudio_url_to_store = (
                     lmstudio_url_to_store or self._lmstudio_base_url
                 )
+            else:
+                lmstudio_url_to_store = self._lmstudio_base_url
 
-            lmstudio_token_to_store: str | None = None
-            if lmstudio_api_token is None:
-                get_token = getattr(self._config, "get_lmstudio_api_token", None)
-                if callable(get_token):
-                    try:
-                        stored = get_token()
-                        if isinstance(stored, str) and stored.strip():
-                            lmstudio_token_to_store = stored.strip()
-                    except Exception:
-                        pass
-                lmstudio_token_to_store = (
-                    lmstudio_token_to_store or self._lmstudio_api_token
-                )
+            if clear_lmstudio_token:
+                lmstudio_token_to_store = None
+                if persist:
+                    set_token = getattr(self._config, "set_lmstudio_api_token", None)
+                    if callable(set_token):
+                        set_token(None)
+            elif lmstudio_api_token is None:
+                if persist:
+                    get_token = getattr(self._config, "get_lmstudio_api_token", None)
+                    if callable(get_token):
+                        try:
+                            stored = get_token()
+                            if isinstance(stored, str) and stored.strip():
+                                lmstudio_token_to_store = stored.strip()
+                        except Exception:
+                            pass
+                    lmstudio_token_to_store = (
+                        lmstudio_token_to_store or self._lmstudio_api_token
+                    )
+                else:
+                    lmstudio_token_to_store = self._lmstudio_api_token
             else:
                 lmstudio_token_to_store = (
                     lmstudio_api_token.strip()
                     if lmstudio_api_token.strip()
                     else None
                 )
-                set_token = getattr(self._config, "set_lmstudio_api_token", None)
-                if callable(set_token):
-                    set_token(lmstudio_token_to_store)
+                if persist:
+                    set_token = getattr(self._config, "set_lmstudio_api_token", None)
+                    if callable(set_token):
+                        set_token(lmstudio_token_to_store)
 
         key_to_store: str | None = None
-        if isinstance(gemini_api_key, str) and gemini_api_key.strip():
+        if clear_gemini_key:
+            key_to_store = None
+            if persist:
+                clear_key = getattr(self._config, "clear_gemini_api_key", None)
+                if callable(clear_key):
+                    clear_key()
+                else:
+                    set_key = getattr(self._config, "set_gemini_api_key", None)
+                    if callable(set_key):
+                        set_key(None)
+        elif isinstance(gemini_api_key, str) and gemini_api_key.strip():
             key_to_store = gemini_api_key.strip()
-            set_key = getattr(self._config, "set_gemini_api_key", None)
-            if callable(set_key):
-                set_key(key_to_store)
-        else:
+            if persist:
+                set_key = getattr(self._config, "set_gemini_api_key", None)
+                if callable(set_key):
+                    set_key(key_to_store)
+        elif persist:
             get_key = getattr(self._config, "get_gemini_api_key", None)
             if callable(get_key):
                 try:
@@ -522,8 +556,9 @@ class ModernRuntime:
                         key_to_store = stored.strip()
                 except Exception:
                     pass
-            else:
-                key_to_store = self._gemini_api_key
+            key_to_store = key_to_store or self._gemini_api_key
+        else:
+            key_to_store = self._gemini_api_key
 
         old_gateways: list[Any] = []
         with self._lock:
@@ -543,6 +578,8 @@ class ModernRuntime:
                 if lmstudio_url_to_store:
                     self._lmstudio_base_url = lmstudio_url_to_store
                 self._lmstudio_api_token = lmstudio_token_to_store
+            elif clear_lmstudio_token:
+                self._lmstudio_api_token = None
             self.required_models = None
             self._indexing_service = None
             self._indexing_service_generation = 0
@@ -596,15 +633,6 @@ class ModernRuntime:
 
         with self._lock:
             updated = dict(self._model_overrides)
-            report = self.readiness
-            catalog = {
-                role: {
-                    choice.model
-                    for choice in report.available_models
-                    if choice.role == role
-                }
-                for role in allowed_roles
-            } if report is not None else {}
             required_models = self.required_models
 
         for role in allowed_roles:
@@ -622,10 +650,6 @@ class ModernRuntime:
                 for marker in (":cloud", "-cloud", "cloud:", ".cloud")
             ):
                 raise ValueError("Cloud-hosted model variants are not supported.")
-            if role in catalog and catalog[role] and normalized not in catalog[role]:
-                raise ValueError(
-                    f"Model {normalized} is not a compatible installed {role} model."
-                )
             updated[role] = normalized
 
         base_models = (
@@ -662,7 +686,9 @@ class ModernRuntime:
             self._indexing_service = None
             self._indexing_service_generation = 0
             self._embedding_gateway = None
-        return self.start_readiness()
+        completion = Future()
+        completion.set_result(self._model_readiness)
+        return completion
 
     def _initialize_readiness(
         self,
@@ -748,7 +774,7 @@ class ModernRuntime:
             embedding_gateway: Any | None = None
             generation_profile = report.selected_profile("generation")
             generation_gateway: Any | None = None
-            if report.ready:
+            if generation_profile is not None:
                 if provider == "gemini":
                     if gemini_api_key:
                         try:
@@ -786,28 +812,37 @@ class ModernRuntime:
                 )
             candidate_gateway: Any | None = None
             decision_gateway: Any | None = None
-            if report.ready:
+            decision_profile = report.selected_profile("decision")
+            if generation_profile is not None or decision_profile is not None:
                 if provider == "gemini":
                     if gemini_api_key:
                         try:
-                            candidate_gateway = GeminiGateway(gemini_api_key)
-                            decision_gateway = GeminiGateway(gemini_api_key)
+                            if generation_profile is not None:
+                                candidate_gateway = GeminiGateway(gemini_api_key)
+                            if decision_profile is not None:
+                                decision_gateway = GeminiGateway(gemini_api_key)
                         except Exception:
-                            candidate_gateway = None
-                            decision_gateway = None
+                            if candidate_gateway is None:
+                                candidate_gateway = None
+                            if decision_gateway is None:
+                                decision_gateway = None
                 else:
                     try:
-                        candidate_gateway = LMStudioGateway(
-                            lmstudio_base_url,
-                            api_token=lmstudio_api_token,
-                        )
-                        decision_gateway = LMStudioGateway(
-                            lmstudio_base_url,
-                            api_token=lmstudio_api_token,
-                        )
+                        if generation_profile is not None:
+                            candidate_gateway = LMStudioGateway(
+                                lmstudio_base_url,
+                                api_token=lmstudio_api_token,
+                            )
+                        if decision_profile is not None:
+                            decision_gateway = LMStudioGateway(
+                                lmstudio_base_url,
+                                api_token=lmstudio_api_token,
+                            )
                     except Exception:
-                        candidate_gateway = None
-                        decision_gateway = None
+                        if candidate_gateway is None:
+                            candidate_gateway = None
+                        if decision_gateway is None:
+                            decision_gateway = None
 
             published_service = False
             with self._lock:

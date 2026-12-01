@@ -31,6 +31,7 @@ from file_tagger.modern_context import (
 )
 from file_tagger.persistence.models import File, FileTag, Tag
 from file_tagger.ollama.readiness import ReadinessReport, RequiredModels
+from file_tagger.domain.readiness import LocalModelChoice
 from file_tagger.domain.contracts import OllamaReadiness
 
 
@@ -260,6 +261,72 @@ def test_apply_lmstudio_provider_persists_base_and_token(
     assert config.lmstudio_api_token == "new-token"
 
 
+def test_apply_provider_persist_false_does_not_mutate_config(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(
+        paths,
+        provider="gemini",
+        api_key="stored-key",
+        lmstudio_base_url="http://127.0.0.1:1234",
+        lmstudio_api_token="stored-token",
+    )
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    returned = runtime.apply_provider(
+        "lmstudio",
+        gemini_api_key="draft-key",
+        lmstudio_base_url="http://localhost:2345",
+        lmstudio_api_token="draft-token",
+        persist=False,
+    )
+
+    assert returned is completion
+    assert runtime.active_provider == "lmstudio"
+    assert runtime._lmstudio_base_url == "http://localhost:2345"
+    assert runtime._lmstudio_api_token == "draft-token"
+    assert runtime._gemini_api_key == "draft-key"
+    assert config.provider == "gemini"
+    assert config.api_key == "stored-key"
+    assert config.lmstudio_base_url == "http://127.0.0.1:1234"
+    assert config.lmstudio_api_token == "stored-token"
+
+
+def test_apply_provider_clear_flags_override_credentials(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(
+        paths,
+        provider="lmstudio",
+        api_key="stored-key",
+        lmstudio_api_token="stored-token",
+    )
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    returned = runtime.apply_provider(
+        "gemini",
+        gemini_api_key="ignored-draft-key",
+        lmstudio_api_token="ignored-draft-token",
+        persist=False,
+        clear_gemini_key=True,
+        clear_lmstudio_token=True,
+    )
+
+    assert returned is completion
+    assert runtime._gemini_api_key is None
+    assert runtime._lmstudio_api_token is None
+    assert config.api_key == "stored-key"
+    assert config.lmstudio_api_token == "stored-token"
+
+
 def test_apply_model_selections_persists_role_choices(
     tmp_path, monkeypatch
 ) -> None:
@@ -283,10 +350,81 @@ def test_apply_model_selections_persists_role_choices(
         }
     )
 
-    assert returned is completion
+    assert returned.done()
     assert config.lmstudio_models["inference"] == "llm-key"
     assert config.lmstudio_models["decision"] == "decision-key"
     assert config.lmstudio_models["embedding"] == "embedding-key"
+
+
+def test_apply_model_selections_accepts_catalog_refresh_choices_when_runtime_catalog_is_stale(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    runtime.readiness = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        available_models=(
+            LocalModelChoice(
+                role="generation",
+                model="old-llm",
+                display_name="Old LLM",
+                loaded=True,
+            ),
+        ),
+    )
+    completion = Future()
+    completion.set_result(None)
+    runtime.start_readiness = lambda on_complete=None: completion
+
+    returned = runtime.apply_model_selections(
+        {
+            "generation": "new-llm",
+            "decision": "new-decision",
+            "embedding": "new-embedding",
+        }
+    )
+
+    assert returned.done()
+    assert config.lmstudio_models["inference"] == "new-llm"
+    assert config.lmstudio_models["decision"] == "new-decision"
+    assert config.lmstudio_models["embedding"] == "new-embedding"
+
+
+def test_apply_model_selections_persists_without_starting_full_readiness(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths)
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    runtime.readiness = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        available_models=(),
+    )
+
+    start_calls = []
+
+    def unexpected_start(on_complete=None):
+        del on_complete
+        start_calls.append(True)
+        raise AssertionError("saving model choices must not start full readiness")
+
+    runtime.start_readiness = unexpected_start
+
+    runtime.apply_model_selections(
+        {
+            "generation": "qwen-generation",
+            "decision": "kev-decision",
+            "embedding": "qwen-embedding",
+        }
+    )
+
+    assert start_calls == []
+    assert config.lmstudio_models["inference"] == "qwen-generation"
+    assert config.lmstudio_models["decision"] == "kev-decision"
+    assert config.lmstudio_models["embedding"] == "qwen-embedding"
 
 
 def test_provider_switch_cancels_old_index_request(
@@ -487,6 +625,74 @@ def test_modern_runtime_routes_ready_gemini_role_gateways(
         runtime._indexing_service._extractor.vision_gateway
         is runtime.generation_gateway
     )
+
+
+def test_modern_runtime_routes_tagging_gateways_when_embedding_is_blocked(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="lmstudio")
+
+    class FakeLMStudioGateway:
+        def __init__(self, base_url, api_token=None) -> None:
+            self.base_url = base_url
+            self.api_token = api_token
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "file_tagger.modern_context.LMStudioGateway",
+        FakeLMStudioGateway,
+    )
+    runtime = initialize_modern_runtime(
+        paths,
+        config,
+        "password",
+        start_readiness=False,
+    )
+    decision = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    generation = ModelProfile(
+        role="generation",
+        model="generation-a",
+        digest="sha256:generation-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    report = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        blocked_roles=("indexing", "search"),
+        blocked_model_roles=("embedding",),
+        profiles=(decision, generation),
+        selected_models=RequiredModels(
+            embedding="embedding-a",
+            decision=decision.model,
+            generation=generation.model,
+        ),
+    )
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+
+    completion = runtime.start_readiness()
+    assert completion.result(timeout=5) is report
+
+    assert isinstance(runtime.generation_gateway, FakeLMStudioGateway)
+    assert isinstance(runtime.candidate_gateway, FakeLMStudioGateway)
+    assert isinstance(runtime.decision_gateway, FakeLMStudioGateway)
+    assert runtime.embedding_gateway is None
+    assert runtime._indexing_service is None
 
 
 def test_modern_database_unavailable_reason_includes_missing_module(
@@ -1394,13 +1600,7 @@ def test_runtime_persists_model_selections_and_refreshes(
         config=config,
     )
 
-    assert refreshed == [
-        RequiredModels(
-            embedding="embeddinggemma-2:440m",
-            decision="tev1:4b",
-            generation="gemma4:e2b",
-        )
-    ]
+    assert refreshed == []
     assert restarted.model_overrides == selected
 
 

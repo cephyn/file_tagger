@@ -91,11 +91,17 @@ class FakeGateway:
         self.embedding_dimensions = embedding_dimensions
         self.embedding_vector = embedding_vector
         self.embed_calls: list[tuple[str, int | None]] = []
+        self.load_calls: list[str] = []
 
     async def list_models(self):
         if self.unavailable:
             raise LMStudioUnavailableError("LM Studio is unavailable.")
         return self.catalog
+
+    async def load_model(self, model: str, **kwargs):
+        del kwargs
+        self.load_calls.append(model)
+        return {"status": "loaded"}
 
     async def model_profile(self, role: str, model: str):
         catalog = next((item for item in self.catalog if item.key == model), None)
@@ -153,6 +159,8 @@ def test_catalog_isolated_by_role_and_saved_selection_is_preserved() -> None:
     )
 
     assert report.ready is True
+    assert report.blocked_model_roles == ()
+    assert report.blocked_roles == ()
     assert report.provider == "lmstudio"
     assert report.selected_models is not None
     assert report.selected_models.as_mapping() == {
@@ -195,7 +203,7 @@ def test_no_saved_selection_uses_first_sorted_compatible_model() -> None:
         )
     )
 
-    assert "tagging" in report.blocked_roles
+    assert report.ready is True
     assert report.selected_models is not None
     assert report.selected_models.as_mapping()["generation"] == "llm-a"
     assert report.selected_models.as_mapping()["decision"] == "decision-a"
@@ -220,7 +228,65 @@ def test_server_unavailability_blocks_every_role() -> None:
     assert report.lm_studio.available is False
 
 
-def test_unloaded_decision_model_is_selectable_but_blocks_tagging() -> None:
+def test_unloaded_models_are_never_loaded_by_readiness() -> None:
+    unloaded_catalog = tuple(
+        item.model_copy(update={"loaded_instances": []})
+        if item.key in {"llm-a", "decision-a", "embedding-a"}
+        else item
+        for item in CATALOG
+    )
+    gateway = FakeGateway(catalog=unloaded_catalog)
+    report = asyncio.run(
+        LMStudioReadinessService(gateway).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-a",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert gateway.load_calls == []
+    assert report.ready is True
+    assert report.selected_models is not None
+    assert report.selected_models.as_mapping() == {
+        "generation": "llm-a",
+        "decision": "decision-a",
+        "embedding": "embedding-a",
+    }
+
+
+@pytest.mark.parametrize("dimensions", [256, 512, 768])
+def test_unknown_embedding_dimensions_are_probed_and_stored(dimensions: int) -> None:
+    catalog = tuple(
+        model.model_copy(update={"dimensions": None})
+        if model.key == "embedding-a"
+        else model
+        for model in CATALOG
+    )
+    gateway = FakeGateway(
+        catalog=catalog,
+        embedding_dimensions=dimensions,
+    )
+
+    report = asyncio.run(
+        LMStudioReadinessService(gateway).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-a",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert gateway.load_calls == []
+    assert gateway.embed_calls == [("embedding-a", dimensions)]
+    embedding_profile = report.selected_profile("embedding")
+    assert embedding_profile is not None
+    assert embedding_profile.dimensions == dimensions
+
+
+def test_unloaded_decision_model_is_benchmarked_and_can_be_ready() -> None:
     gateway = FakeGateway()
     report = asyncio.run(
         LMStudioReadinessService(gateway).check(
@@ -232,9 +298,8 @@ def test_unloaded_decision_model_is_selectable_but_blocks_tagging() -> None:
         )
     )
 
-    assert report.ready is False
-    assert "tagging" in report.blocked_roles
-    assert any("load" in instruction.lower() for instruction in report.instructions)
+    assert report.ready is True
+    assert "tagging" not in report.blocked_roles
     assert any(
         choice.model == "decision-a" and choice.loaded is False
         for choice in report.available_models
@@ -242,7 +307,7 @@ def test_unloaded_decision_model_is_selectable_but_blocks_tagging() -> None:
 
 
 @pytest.mark.parametrize("dimensions", [1024])
-def test_unsupported_embedding_dimensions_block_indexing(dimensions: int) -> None:
+def test_catalog_readiness_does_not_probe_embedding_dimensions(dimensions: int) -> None:
     gateway = FakeGateway(embedding_dimensions=dimensions)
     report = asyncio.run(
         LMStudioReadinessService(gateway).check(
@@ -255,11 +320,33 @@ def test_unsupported_embedding_dimensions_block_indexing(dimensions: int) -> Non
     )
 
     assert report.ready is False
-    assert "indexing" in report.blocked_roles
-    assert "search" in report.blocked_roles
+    assert set(report.blocked_model_roles) == {"embedding"}
+    assert set(report.blocked_roles) == {"indexing", "search"}
+    assert gateway.embed_calls == [
+        ("embedding-a", 1024),
+        ("embedding-b", 1024),
+    ]
 
 
-def test_malformed_embedding_vectors_fail_readiness() -> None:
+def test_saved_embedding_choice_is_preserved_without_runtime_fallback() -> None:
+    gateway = FakeGateway()
+    report = asyncio.run(
+        LMStudioReadinessService(gateway).check(
+            {
+                "generation": "llm-a",
+                "decision": "decision-b",
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert report.ready is True
+    assert report.selected_models is not None
+    assert report.selected_models.embedding == "embedding-a"
+    assert gateway.embed_calls == [("embedding-a", 768)]
+
+
+def test_malformed_embedding_vectors_are_not_probed_at_catalog_readiness() -> None:
     gateway = FakeGateway(
         embedding_dimensions=768,
         embedding_vector=(math.inf,),
@@ -275,8 +362,12 @@ def test_malformed_embedding_vectors_fail_readiness() -> None:
     )
 
     assert report.ready is False
-    assert "indexing" in report.blocked_roles
-    assert any("vector" in error.lower() for error in report.errors)
+    assert set(report.blocked_model_roles) == {"embedding"}
+    assert set(report.blocked_roles) == {"indexing", "search"}
+    assert gateway.embed_calls == [
+        ("embedding-a", 768),
+        ("embedding-b", 768),
+    ]
 
 
 def test_embedding_profile_digest_changes_with_identity_and_dimensions() -> None:
