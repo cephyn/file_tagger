@@ -327,6 +327,7 @@ class AIProviderSettingsDialog(QDialog):
             "decision": [],
             "embedding": [],
         }
+        saved_models_by_role: dict[str, str] = {}
         for choice in report.available_models:
             if choice.role in choices:
                 choices[choice.role].append(choice)
@@ -348,6 +349,7 @@ class AIProviderSettingsDialog(QDialog):
                             choice.model == saved
                             for choice in choices[role]
                         ):
+                            saved_models_by_role[role] = saved
                             continue
                         choices[role].insert(
                             0,
@@ -363,6 +365,7 @@ class AIProviderSettingsDialog(QDialog):
             selector.blockSignals(True)
             selector.clear()
             role_choices = choices[role]
+            role_choices.sort(key=lambda choice: choice.model)
             if not role_choices:
                 selector.addItem(NO_COMPATIBLE_MODEL)
                 selector.setEnabled(False)
@@ -373,11 +376,13 @@ class AIProviderSettingsDialog(QDialog):
                         label = f"{choice.model} (load required)"
                     selector.addItem(label)
                 selector.setEnabled(True)
-                current = (
-                    report.selected_models.as_mapping().get(role)
-                    if report.selected_models is not None
-                    else None
-                )
+                current = saved_models_by_role.get(role)
+                if current is None:
+                    current = (
+                        report.selected_models.as_mapping().get(role)
+                        if report.selected_models is not None
+                        else None
+                    )
                 if isinstance(current, str):
                     idx = selector.findText(current)
                     if idx >= 0:
@@ -419,7 +424,9 @@ class AIProviderSettingsDialog(QDialog):
             if not role_choices:
                 selected = None
             else:
-                selected = selected_mapping.get(role)
+                selected = saved_models_by_role.get(role)
+                if not isinstance(selected, str):
+                    selected = selected_mapping.get(role)
                 if not isinstance(selected, str):
                     selected = role_choices[0].model
             detail_lines.append(
@@ -598,6 +605,7 @@ class AIProviderSettingsDialog(QDialog):
         draft = dict(self._lmstudio_draft_models or {})
         for role in ("generation", "decision", "embedding"):
             role_choices = choices_by_role[role]
+            role_choices.sort(key=lambda choice: choice.model)
             saved = draft.get(role)
             if isinstance(saved, str) and any(
                 choice.model == saved
@@ -1199,6 +1207,7 @@ class AIProviderSettingsDialog(QDialog):
             selector.blockSignals(True)
             selector.clear()
             role_choices = choices[role]
+            role_choices.sort(key=lambda choice: choice.model)
             if not role_choices:
                 selector.addItem(NO_COMPATIBLE_MODEL)
                 selector.setEnabled(False)

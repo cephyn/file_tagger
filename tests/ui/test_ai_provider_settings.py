@@ -645,6 +645,144 @@ def test_gemini_refresh_cancel_restores_old_provider_settings(qtbot) -> None:
     assert config.gemini_api_key == "stored-gemini-key"
 
 
+def test_lmstudio_catalog_choices_and_defaults_use_alphabetical_order(
+    qtbot,
+    monkeypatch,
+) -> None:
+    catalog = (
+        LMStudioModel(
+            key="zeta-llm",
+            display_name="Zeta LLM",
+            type="llm",
+            max_context_length=32_768,
+            loaded_instances=[{"id": "zeta-instance"}],
+        ),
+        LMStudioModel(
+            key="alpha-llm",
+            display_name="Alpha LLM",
+            type="llm",
+            max_context_length=32_768,
+            loaded_instances=[{"id": "alpha-instance"}],
+        ),
+        LMStudioModel(
+            key="zeta-decision",
+            display_name="Zeta Decision",
+            type="decision",
+            max_context_length=64_000,
+            loaded_instances=[{"id": "zeta-decision-instance"}],
+        ),
+        LMStudioModel(
+            key="alpha-decision",
+            display_name="Alpha Decision",
+            type="decision",
+            max_context_length=64_000,
+            loaded_instances=[{"id": "alpha-decision-instance"}],
+        ),
+        LMStudioModel(
+            key="zeta-embedding",
+            display_name="Zeta Embedding",
+            type="embedding",
+            max_context_length=8_192,
+            loaded_instances=[{"id": "zeta-embedding-instance"}],
+        ),
+        LMStudioModel(
+            key="alpha-embedding",
+            display_name="Alpha Embedding",
+            type="embedding",
+            max_context_length=8_192,
+            loaded_instances=[{"id": "alpha-embedding-instance"}],
+        ),
+    )
+    patch_lmstudio_catalog(monkeypatch, catalog)
+
+    dialog = AIProviderSettingsDialog(lmstudio_report(), refresh_provider=object())
+    qtbot.addWidget(dialog)
+    dialog.refresh()
+
+    qtbot.waitUntil(
+        lambda: dialog.lmstudio_catalog_status.text() == "6 compatible model choices",
+        timeout=5000,
+    )
+
+    expected = {
+        "generation": ["alpha-llm", "zeta-llm"],
+        "decision": ["alpha-decision", "zeta-decision"],
+        "embedding": ["alpha-embedding", "zeta-embedding"],
+    }
+    for role, choices in expected.items():
+        selector = dialog.model_selectors[role]
+        assert [
+            selector.itemText(index) for index in range(selector.count())
+        ] == choices
+        assert selector.currentText() == choices[0]
+
+    assert dialog.lmstudio_refresh_detail.text() == (
+        "Inference: alpha-llm\n"
+        "Decision: alpha-decision\n"
+        "Embedding: alpha-embedding"
+    )
+
+
+def test_lmstudio_saved_selections_remain_current_when_catalog_is_sorted(
+    qtbot,
+) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "zeta-llm",
+        "decision": "zeta-decision",
+        "embedding": "zeta-embedding",
+    }
+    unsorted_report = lmstudio_report().model_copy(
+        update={
+            "available_models": (
+                LocalModelChoice(
+                    role="generation",
+                    model="zeta-llm",
+                    display_name="Zeta LLM",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="generation",
+                    model="alpha-llm",
+                    display_name="Alpha LLM",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="decision",
+                    model="zeta-decision",
+                    display_name="Zeta Decision",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="decision",
+                    model="alpha-decision",
+                    display_name="Alpha Decision",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="embedding",
+                    model="zeta-embedding",
+                    display_name="Zeta Embedding",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="embedding",
+                    model="alpha-embedding",
+                    display_name="Alpha Embedding",
+                    loaded=True,
+                ),
+            ),
+        }
+    )
+
+    dialog = AIProviderSettingsDialog(unsorted_report, config=config)
+    qtbot.addWidget(dialog)
+
+    assert dialog.model_selectors["generation"].currentText() == "zeta-llm"
+    assert dialog.model_selectors["decision"].currentText() == "zeta-decision"
+    assert dialog.model_selectors["embedding"].currentText() == "zeta-embedding"
+
+
 def test_lmstudio_refresh_polls_catalog_without_full_runtime_readiness(
     qtbot,
     monkeypatch,
