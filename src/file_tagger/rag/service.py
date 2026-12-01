@@ -6,7 +6,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import inspect
@@ -597,25 +597,28 @@ class RagService:
                 version = previous_state.version if previous_state is not None else 0
 
             answer: CitedAnswer | None = None
-            async for fragment, final_answer in _generate_answer_stream_async(
-                checked_question,
-                selected,
-                model=self.model,
-                gateway=self._gateway,
-                markdown_context=checked_context,
-                rerank=rerank,
-                rerank_top_k=rerank_top_k,
-                max_context_retries=max_context_retries,
-                history=previous_history,
-                cancellation_check=lambda: self._is_session_cancelled(
-                    checked_session,
-                    cancellation_check,
-                ),
-            ):
-                if fragment:
-                    yield fragment
-                if final_answer is not None:
-                    answer = final_answer
+            async with aclosing(
+                _generate_answer_stream_async(
+                    checked_question,
+                    selected,
+                    model=self.model,
+                    gateway=self._gateway,
+                    markdown_context=checked_context,
+                    rerank=rerank,
+                    rerank_top_k=rerank_top_k,
+                    max_context_retries=max_context_retries,
+                    history=previous_history,
+                    cancellation_check=lambda: self._is_session_cancelled(
+                        checked_session,
+                        cancellation_check,
+                    ),
+                )
+            ) as answer_stream:
+                async for fragment, final_answer in answer_stream:
+                    if fragment:
+                        yield fragment
+                    if final_answer is not None:
+                        answer = final_answer
             if answer is None:
                 answer = CitedAnswer(
                     question=checked_question,
@@ -1413,19 +1416,21 @@ async def _generate_answer_stream_async(
                             return_exceptions=True,
                         )
                 finally:
-                    close = getattr(iterator, "aclose", None)
-                    if callable(close):
-                        try:
-                            closed = close()
-                            if inspect.isawaitable(closed):
-                                await closed
-                        except BaseException as close_error:
-                            if primary_error is None:
-                                raise
-                            primary_error.add_note(
-                                "RAG answer stream cleanup failed: "
-                                f"{type(close_error).__name__}: {close_error}"
-                            )
+                    for stream_object in (stream, iterator):
+                        close = getattr(stream_object, "aclose", None)
+                        if callable(close):
+                            try:
+                                closed = close()
+                                if inspect.isawaitable(closed):
+                                    await closed
+                            except BaseException as close_error:
+                                if primary_error is None:
+                                    raise
+                                primary_error.add_note(
+                                    "RAG answer stream cleanup failed: "
+                                    f"{type(close_error).__name__}: "
+                                    f"{close_error}"
+                                )
         except GenerationContextRejectedError:
             if len(bounded) <= 1 or retries >= max_context_retries:
                 raise

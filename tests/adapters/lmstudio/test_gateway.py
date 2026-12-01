@@ -857,6 +857,171 @@ def test_model_lease_rejects_child_task_nesting_and_unloads_outer_instance(
     assert seen == ["load:llm-key", "unload:owned-instance"]
 
 
+def test_model_lease_rejects_child_nesting_during_later_parent_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+    lease_count = 0
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        nonlocal lease_count
+        del kwargs
+        lease_count += 1
+        return {
+            "status": "loaded",
+            "instance_id": f"{model_key}-{lease_count}",
+        }
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def child_lease(release: asyncio.Event) -> None:
+        await release.wait()
+        async with gateway.model_lease("llm-key"):
+            pytest.fail("stale child lease marker should remain active")
+
+    async def exercise() -> None:
+        release_child = asyncio.Event()
+        async with gateway.model_lease("llm-key"):
+            child = asyncio.create_task(child_lease(release_child))
+
+        async with gateway.model_lease("llm-key"):
+            release_child.set()
+            with pytest.raises(RuntimeError, match="nested leases"):
+                await child
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+    assert lease_count == 2
+
+
+def test_model_lease_rejects_fresh_task_with_active_inherited_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        return {"status": "loaded", "instance_id": f"{model_key}-owned"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def exercise() -> None:
+        async with gateway.model_lease("llm-key"):
+            fresh_task = asyncio.create_task(gateway.model_lease("llm-key").__aenter__())
+            with pytest.raises(RuntimeError, match="nested leases"):
+                await fresh_task
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+
+def test_model_lease_rejects_fresh_task_advancing_active_leased_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(
+        key="llm-key",
+        display_name="LLM",
+        type="llm",
+    )
+    gateway = LMStudioGateway()
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        return {"status": "loaded", "instance_id": f"{model_key}-owned"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def leased_stream():
+        async with gateway.model_lease("llm-key"):
+            yield "leased"
+            async with gateway.model_lease("llm-key"):
+                pytest.fail("active stream should not acquire a nested lease")
+
+    async def exercise() -> None:
+        stream = leased_stream()
+        assert await asyncio.create_task(anext(stream)) == "leased"
+        with pytest.raises(RuntimeError, match="nested leases"):
+            await asyncio.create_task(anext(stream))
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+
+def test_model_lease_rejects_grandchild_inherited_marker_during_later_parent_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = LMStudioModel(key="llm-key", display_name="LLM", type="llm")
+    gateway = LMStudioGateway()
+
+    async def list_models() -> tuple[LMStudioModel, ...]:
+        return (model,)
+
+    async def load_model(model_key: str, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        return {"status": "loaded", "instance_id": f"{model_key}-owned"}
+
+    async def unload_model(instance_id: str) -> dict[str, object]:
+        return {"status": "unloaded", "instance_id": instance_id}
+
+    monkeypatch.setattr(gateway, "list_models", list_models)
+    monkeypatch.setattr(gateway, "load_model", load_model)
+    monkeypatch.setattr(gateway, "unload_model", unload_model)
+
+    async def grandchild_lease(release: asyncio.Event) -> None:
+        await release.wait()
+        async with gateway.model_lease("llm-key"):
+            pytest.fail("stale grandchild marker should be rejected")
+
+    async def child_task(release: asyncio.Event) -> None:
+        child = asyncio.create_task(grandchild_lease(release))
+        await asyncio.sleep(0)
+        await child
+
+    async def exercise() -> None:
+        release = asyncio.Event()
+        async with gateway.model_lease("llm-key"):
+            child = asyncio.create_task(child_task(release))
+
+        async with gateway.model_lease("llm-key"):
+            release.set()
+            with pytest.raises(RuntimeError, match="nested leases"):
+                await child
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=0.2))
+
+
 def test_model_lease_propagates_unload_failure_without_primary_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

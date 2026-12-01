@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import math
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
+from types import FrameType
 from typing import Any, ClassVar, Literal
 
 import httpx
@@ -34,7 +36,35 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
 
 class _ModelLeaseState:
     def __init__(self) -> None:
-        self.active = True
+        self.token: object | None = None
+        self.ancestry: tuple[FrameType, ...] = ()
+        self.owner_task: asyncio.Task[Any] | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.token is not None
+
+    def begin(
+        self,
+        token: object,
+        ancestry: tuple[FrameType, ...],
+    ) -> None:
+        self.token = token
+        self.ancestry = ancestry
+        self.owner_task = asyncio.current_task()
+
+    def end(self, token: object) -> None:
+        if self.token is token:
+            self.token = None
+            self.ancestry = ()
+            self.owner_task = None
+
+    def includes(self, ancestry: tuple[FrameType, ...]) -> bool:
+        return any(
+            active_frame is current_frame
+            for active_frame in self.ancestry
+            for current_frame in ancestry
+        )
 
 
 def _profile_digest(
@@ -59,6 +89,8 @@ def _profile_digest(
 class LMStudioGateway:
     provider = "lmstudio"
     _model_lease_lock: ClassVar[threading.Lock] = threading.Lock()
+    _model_lease_state_lock: ClassVar[threading.Lock] = threading.Lock()
+    _active_model_lease: ClassVar[_ModelLeaseState | None] = None
     _model_lease_owner: ClassVar[ContextVar[_ModelLeaseState | None]] = (
         ContextVar("lmstudio_model_lease_owner", default=None)
     )
@@ -391,6 +423,21 @@ class LMStudioGateway:
         while not cls._model_lease_lock.acquire(blocking=False):
             await asyncio.sleep(0.001)
 
+    @staticmethod
+    def _model_lease_ancestry() -> tuple[FrameType, ...]:
+        frames: list[FrameType] = []
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                module_name = frame.f_globals.get("__name__", "")
+                if isinstance(module_name, str) and module_name.startswith("asyncio."):
+                    break
+                frames.append(frame)
+                frame = frame.f_back
+            return tuple(frames)
+        finally:
+            del frame
+
     @asynccontextmanager
     async def model_lease(
         self,
@@ -401,16 +448,35 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
+        ancestry = self._model_lease_ancestry()
         inherited_state = self._model_lease_owner.get()
-        if inherited_state is not None and inherited_state.active:
+        with self._model_lease_state_lock:
+            active_state = self._active_model_lease
+            nested = (
+                inherited_state is not None and inherited_state.active
+            ) or (
+                inherited_state is not None
+                and not inherited_state.active
+                and active_state is not None
+                and active_state.active
+            ) or (
+                active_state is not None
+                and active_state.active
+                and active_state.includes(ancestry)
+            )
+        if nested:
             raise RuntimeError(
                 "The caller already owns an LM Studio model lease in this task "
-                "context, possibly inherited by a child task; "
+                "ancestry, possibly inherited by a child task; "
                 "nested leases are not supported."
             )
 
         await self._acquire_model_lease_lock()
+        lease_token = object()
         lease_state = _ModelLeaseState()
+        with self._model_lease_state_lock:
+            lease_state.begin(lease_token, ancestry)
+            self._active_model_lease = lease_state
         self._model_lease_owner.set(lease_state)
         owned_instance_id: str | None = None
         primary_error: BaseException | None = None
@@ -465,10 +531,11 @@ class LMStudioGateway:
                     f"{type(unload_error).__name__}: {unload_error}"
                 )
             finally:
-                try:
-                    self._model_lease_lock.release()
-                finally:
-                    lease_state.active = False
+                with self._model_lease_state_lock:
+                    if self._active_model_lease is lease_state:
+                        self._active_model_lease = None
+                    lease_state.end(lease_token)
+                self._model_lease_lock.release()
 
     async def unload_model(self, instance_id: str) -> dict[str, Any]:
         if not isinstance(instance_id, str) or not instance_id.strip():

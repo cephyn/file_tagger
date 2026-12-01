@@ -2365,6 +2365,119 @@ def test_rag_stream_emits_gateway_fragments_before_answer_is_complete() -> None:
     assert answer.citations == evidence[0].citations
 
 
+def test_rag_stream_exhaustion_closes_upstream_iterator() -> None:
+    evidence = _evidence()
+
+    async def run() -> None:
+        upstream_closed = False
+
+        class ClosableStreamingGateway:
+            async def chat_stream(
+                self,
+                model: str,
+                *,
+                messages: Sequence[Mapping[str, Any]],
+                schema: Mapping[str, Any] | None = None,
+                keep_alive: float | str | None = "5m",
+            ):
+                nonlocal upstream_closed
+                del model, messages, schema, keep_alive
+                try:
+                    yield "plain answer"
+                finally:
+                    upstream_closed = True
+
+        service = RagService(gateway=ClosableStreamingGateway())
+        fragments = [
+            fragment
+            async for fragment in service.answer_question_stream_async(
+                "Find suitable encounters",
+                evidence,
+            )
+        ]
+
+        assert "".join(fragments)
+        assert upstream_closed is True
+
+    asyncio.run(run())
+
+
+def test_rag_stream_error_closes_upstream_iterator() -> None:
+    evidence = _evidence()
+
+    async def run() -> None:
+        upstream_closed = False
+
+        class ErrorStreamingGateway:
+            async def chat_stream(
+                self,
+                model: str,
+                *,
+                messages: Sequence[Mapping[str, Any]],
+                schema: Mapping[str, Any] | None = None,
+                keep_alive: float | str | None = "5m",
+            ):
+                nonlocal upstream_closed
+                del model, messages, schema, keep_alive
+                try:
+                    yield "partial"
+                    raise RuntimeError("stream failed")
+                finally:
+                    upstream_closed = True
+
+        service = RagService(gateway=ErrorStreamingGateway())
+        public_stream = service.answer_question_stream_async(
+            "Find suitable encounters",
+            evidence,
+        )
+
+        assert await anext(public_stream) == "partial"
+        with pytest.raises(RuntimeError, match="stream failed"):
+            await anext(public_stream)
+        assert upstream_closed is True
+
+    asyncio.run(run())
+
+
+def test_rag_stream_close_closes_upstream_iterator_after_first_fragment() -> None:
+    evidence = _evidence()
+    claim = "A dragon guards the flooded temple."
+
+    async def run() -> None:
+        upstream_closed = False
+
+        class ClosableStreamingGateway:
+            async def chat_stream(
+                self,
+                model: str,
+                *,
+                messages: Sequence[Mapping[str, Any]],
+                schema: Mapping[str, Any] | None = None,
+                keep_alive: float | str | None = "5m",
+            ):
+                nonlocal upstream_closed
+                del model, messages, schema, keep_alive
+                try:
+                    yield claim
+                    yield "unreachable"
+                finally:
+                    upstream_closed = True
+
+        service = RagService(gateway=ClosableStreamingGateway())
+        public_stream = service.answer_question_stream_async(
+            "Find suitable encounters",
+            evidence,
+        )
+
+        assert await anext(public_stream) == claim
+        await public_stream.aclose()
+        await asyncio.sleep(0)
+
+        assert upstream_closed is True
+
+    asyncio.run(run())
+
+
 def test_rag_stream_cancellation_closes_upstream_iterator_and_awaits_anext() -> None:
     evidence = _evidence()
 
