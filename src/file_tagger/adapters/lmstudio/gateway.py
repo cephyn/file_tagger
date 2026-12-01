@@ -67,6 +67,16 @@ class _ModelLeaseState:
         )
 
 
+class _RoleBatchState:
+    def __init__(
+        self,
+        gateway: LMStudioGateway,
+        model: LMStudioModel,
+    ) -> None:
+        self.gateway = gateway
+        self.model = model
+
+
 def _profile_digest(
     model: LMStudioModel,
     role: ModelRole,
@@ -93,6 +103,9 @@ class LMStudioGateway:
     _active_model_lease: ClassVar[_ModelLeaseState | None] = None
     _model_lease_owner: ClassVar[ContextVar[_ModelLeaseState | None]] = (
         ContextVar("lmstudio_model_lease_owner", default=None)
+    )
+    _role_batch_owner: ClassVar[ContextVar[_RoleBatchState | None]] = (
+        ContextVar("lmstudio_role_batch_owner", default=None)
     )
 
     def __init__(
@@ -439,6 +452,120 @@ class LMStudioGateway:
             del frame
 
     @asynccontextmanager
+    async def role_batch(
+        self,
+        model: str,
+        *,
+        context_length: int | None = None,
+        flash_attention: bool | None = None,
+    ) -> AsyncIterator[LMStudioModel]:
+        self._validate_model(model)
+        requested_model = model.strip()
+        inherited_batch = self._role_batch_owner.get()
+        if inherited_batch is not None:
+            if (
+                inherited_batch.gateway is self
+                and inherited_batch.model.key == requested_model
+            ):
+                yield inherited_batch.model
+                return
+            raise RuntimeError(
+                "Cannot nest a different LM Studio role batch while "
+                "another role batch is active."
+            )
+
+        ancestry = self._model_lease_ancestry()
+        inherited_state = self._model_lease_owner.get()
+        with self._model_lease_state_lock:
+            active_state = self._active_model_lease
+            nested = (
+                inherited_state is not None and inherited_state.active
+            ) or (
+                active_state is not None
+                and active_state.active
+                and active_state.includes(ancestry)
+            )
+            if nested:
+                raise RuntimeError(
+                    "The caller already owns an LM Studio model lease in this task "
+                    "ancestry; enter role_batch before nested operations."
+                )
+
+        await self._acquire_model_lease_lock()
+        lease_token = object()
+        lease_state = _ModelLeaseState()
+        with self._model_lease_state_lock:
+            lease_state.begin(lease_token, ancestry)
+            self._active_model_lease = lease_state
+        owner_token = self._model_lease_owner.set(lease_state)
+        owned_instance_id: str | None = None
+        primary_error: BaseException | None = None
+        batch_token: object | None = None
+        try:
+            selected = next(
+                (
+                    candidate
+                    for candidate in await self.list_models()
+                    if candidate.key == requested_model
+                ),
+                None,
+            )
+            if selected is None:
+                raise ModelMissingError(
+                    f"LM Studio model is not installed: {requested_model}."
+                )
+
+            leased_model = selected
+            if not selected.loaded_instance_ids:
+                payload = await self.load_model(
+                    requested_model,
+                    context_length=context_length,
+                    flash_attention=flash_attention,
+                )
+                instance_id = payload.get("instance_id")
+                if not isinstance(instance_id, str) or not instance_id.strip():
+                    raise LMStudioUnavailableError(
+                        "LM Studio returned an invalid model load instance."
+                    )
+                owned_instance_id = instance_id.strip()
+                leased_model = selected.model_copy(
+                    update={
+                        "loaded_instances": ({"id": owned_instance_id},),
+                    }
+                )
+
+            batch_state = _RoleBatchState(self, leased_model)
+            batch_token = self._role_batch_owner.set(batch_state)
+            yield leased_model
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            try:
+                if batch_token is not None:
+                    self._role_batch_owner.reset(batch_token)
+                if owned_instance_id is not None:
+                    await self.unload_model(owned_instance_id)
+            except BaseException as unload_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(
+                    "LM Studio unload cleanup failed for model "
+                    f"{requested_model!r}, instance {owned_instance_id!r}: "
+                    f"{type(unload_error).__name__}: {unload_error}"
+                )
+            finally:
+                with self._model_lease_state_lock:
+                    if self._active_model_lease is lease_state:
+                        self._active_model_lease = None
+                    lease_state.end(lease_token)
+                if lease_state.owner_task is asyncio.current_task():
+                    self._model_lease_owner.reset(owner_token)
+                else:
+                    self._model_lease_owner.set(None)
+                self._model_lease_lock.release()
+
+    @asynccontextmanager
     async def model_lease(
         self,
         model: str,
@@ -448,6 +575,14 @@ class LMStudioGateway:
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
         requested_model = model.strip()
+        inherited_batch = self._role_batch_owner.get()
+        if (
+            inherited_batch is not None
+            and inherited_batch.gateway is self
+            and inherited_batch.model.key == requested_model
+        ):
+            yield inherited_batch.model
+            return
         ancestry = self._model_lease_ancestry()
         inherited_state = self._model_lease_owner.get()
         with self._model_lease_state_lock:

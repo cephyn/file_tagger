@@ -401,6 +401,208 @@ def test_model_lease_preserves_existing_ownership_without_load_or_unload() -> No
     assert seen == ["/api/v1/models", "operation"]
 
 
+def test_role_batch_loads_once_reuses_owned_instance_and_unloads_once() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][1],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "embedding-instance"},
+            )
+        if request.url.path == "/v1/embeddings":
+            payload = __import__("json").loads(request.content)
+            input_value = payload["input"]
+            expected_count = (
+                1
+                if isinstance(input_value, str)
+                else len(input_value)
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": index, "embedding": [0.1]}
+                        for index in range(expected_count)
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/unload":
+            assert __import__("json").loads(request.content) == {
+                "instance_id": "embedding-instance"
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "status": "unloaded",
+                    "instance_id": "embedding-instance",
+                },
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key") as leased:
+            assert leased.key == "embedding-key"
+            await gateway.embed("embedding-key", "first")
+            async with gateway.model_lease("embedding-key") as nested:
+                assert nested.loaded_instance_ids == ("embedding-instance",)
+                await gateway.embed("embedding-key", ["second", "third"])
+
+    asyncio.run(exercise())
+
+    assert requests.count(("GET", "/api/v1/models")) == 1
+    assert requests.count(("POST", "/api/v1/models/load")) == 1
+    assert requests.count(("POST", "/v1/embeddings")) == 2
+    assert requests.count(("POST", "/api/v1/models/unload")) == 1
+
+
+def test_role_batch_preserves_preloaded_model_without_unload() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][1],
+                            "loaded_instances": [{"id": "preloaded-instance"}],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/embeddings":
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [0.1]}]},
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key"):
+            await gateway.embed("embedding-key", "first")
+
+    asyncio.run(exercise())
+
+    assert requests == [
+        ("GET", "/api/v1/models"),
+        ("POST", "/v1/embeddings"),
+    ]
+
+
+def test_role_batch_unloads_owned_instance_on_failure() -> None:
+    requests: list[tuple[str, str]] = []
+    operation_error = RuntimeError("role batch failed")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][1],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "owned-instance"},
+            )
+        if request.url.path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "owned-instance"},
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key"):
+            raise operation_error
+
+    with pytest.raises(RuntimeError, match="role batch failed") as captured:
+        asyncio.run(exercise())
+
+    assert captured.value is operation_error
+    assert requests.count(("POST", "/api/v1/models/load")) == 1
+    assert requests.count(("POST", "/api/v1/models/unload")) == 1
+
+
+def test_role_batch_unloads_owned_instance_on_cancellation() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            **CATALOG["models"][1],
+                            "loaded_instances": [],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/models/load":
+            return httpx.Response(
+                200,
+                json={"status": "loaded", "instance_id": "owned-instance"},
+            )
+        if request.url.path == "/api/v1/models/unload":
+            return httpx.Response(
+                200,
+                json={"status": "unloaded", "instance_id": "owned-instance"},
+            )
+        pytest.fail(f"unexpected request: {request.method} {request.url.path}")
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    async def exercise() -> None:
+        async with gateway.role_batch("embedding-key"):
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(exercise())
+
+    assert requests.count(("POST", "/api/v1/models/load")) == 1
+    assert requests.count(("POST", "/api/v1/models/unload")) == 1
+
+
 @pytest.mark.parametrize(
     ("operation", "model_key", "model_type", "endpoint"),
     [
