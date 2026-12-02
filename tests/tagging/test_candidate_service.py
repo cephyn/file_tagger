@@ -1693,7 +1693,7 @@ def test_production_tag_suggester_cache_hit_does_not_wait_during_active_readines
             document_state_digest=hashlib.sha256(
                 document_state.encode("utf-8")
             ).hexdigest(),
-            extraction_version="tag-suggestion-state-v1",
+            extraction_version="tag-suggestion-state-v2",
             candidate_model_digest=generation_profile.digest,
             decision_model_digest=decision_profile.digest,
             candidate_set_digest=_candidate_set_digest(()),
@@ -1709,7 +1709,7 @@ def test_production_tag_suggester_cache_hit_does_not_wait_during_active_readines
         document_state_digest=hashlib.sha256(
             document_state.encode("utf-8")
         ).hexdigest(),
-        extraction_version="tag-suggestion-state-v1",
+        extraction_version="tag-suggestion-state-v2",
         candidate_model_digest=generation_profile.digest,
         decision_model_digest=decision_profile.digest,
         candidate_set_digest=_candidate_set_digest(()),
