@@ -259,6 +259,60 @@ async def recommend_tags_async(
             )
         )
         resolved_query_embedding = query_embedding
+        if gemini_tag_analysis:
+            preflight_existing = _semantic_existing_tags(
+                search,
+                document_state,
+                limit=semantic_limit,
+                query_embedding=None,
+                embedding_model_digest=embedding_model_digest,
+                embedding_index_version=embedding_index_version,
+                embedding_profile=embedding_profile,
+            )
+            preflight_limit = min(max_candidates, semantic_limit)
+            bounded_preflight_existing = preflight_existing[:preflight_limit]
+            preflight_candidate_set_digest = _candidate_set_digest(
+                (*bounded_preflight_existing, *existing_tags)
+            )
+            preflight_existing_spelling = _existing_tag_spelling(
+                (*existing_tags, *bounded_preflight_existing)
+            )
+            if cache is not None and not force_refresh:
+                cached = cache.lookup(
+                    file_hash,
+                    file_id=file_id,
+                    file_path=file_path,
+                    document_state_digest=document_state_digest,
+                    extraction_version=extraction_version,
+                    candidate_model_digest=resolved_candidate_digest,
+                    decision_model_digest=resolved_decision_digest,
+                    candidate_set_digest=preflight_candidate_set_digest,
+                    embedding_model_digest=(
+                        embedding_profile.digest
+                        if embedding_profile is not None
+                        else None
+                    ),
+                    max_candidates=max_candidates,
+                    confirmation_threshold=confirmation_threshold,
+                )
+                if cached is not None:
+                    refreshed = _refresh_cached_spelling(
+                        cached,
+                        bounded_preflight_existing,
+                        preflight_existing_spelling,
+                    )
+                    if refreshed != cached:
+                        cache.store(refreshed)
+                    return refreshed
+
+            if not cost_confirmed:
+                estimate = estimate_cloud_cost(
+                    (),
+                    document_state,
+                    provider="gemini",
+                )
+                raise CloudCostConfirmationRequiredError(estimate)
+
         if (
             resolved_query_embedding is None
             and embedding_profile is not None
@@ -314,13 +368,6 @@ async def recommend_tags_async(
                     cache.store(refreshed)
                 return refreshed
 
-        if gemini_tag_analysis and not cost_confirmed:
-            estimate = estimate_cloud_cost(
-                (),
-                document_state,
-                provider="gemini",
-            )
-            raise CloudCostConfirmationRequiredError(estimate)
         if not lmstudio_generation_role_batch:
             resolved_candidate_digest = await _model_digest(
                 selected_gateway,

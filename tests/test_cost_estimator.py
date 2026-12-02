@@ -38,6 +38,16 @@ def test_gemini_estimate_counts_every_chunk_and_tag_pass() -> None:
     assert estimate.requires_confirmation is True
 
 
+def test_gemini_estimate_empty_chunks_uses_document_tokens() -> None:
+    estimate = estimate_cloud_cost(
+        (),
+        document_state="x" * 400,
+        provider="gemini",
+    )
+
+    assert estimate.embedding_tokens == 100
+
+
 def test_ollama_estimate_is_free() -> None:
     estimate = estimate_cloud_cost(
         [_chunk("x" * 400, 0)],

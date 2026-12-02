@@ -3077,7 +3077,7 @@ def test_gemini_tag_analysis_requires_confirmation_after_embedding_before_chat()
         )
 
     assert exc_info.value.estimate.provider == "gemini"
-    assert embedding_gateway.embed_calls == 1
+    assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
 
@@ -3167,7 +3167,7 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
 
     assert result.decisions == cached.decisions
     assert cache.lookup_calls == 1
-    assert embedding_gateway.embed_calls == 1
+    assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
 

@@ -130,7 +130,11 @@ def estimate_cloud_cost(
 
     selected_pricing = pricing or CloudPricingTable.for_gemini()
     document_tokens = estimate_token_count(document_state) if document_state else 0
-    embedding_tokens = sum(estimate_token_count(chunk.text) for chunk in chunks)
+    embedding_tokens = (
+        sum(estimate_token_count(chunk.text) for chunk in chunks)
+        if chunks
+        else document_tokens
+    )
     candidate_input_tokens = document_tokens + 16
     decision_input_tokens = document_tokens + 32
     tag_output_tokens = 512
