@@ -509,9 +509,9 @@ def test_candidate_chat_splits_context_rejections() -> None:
             if content.endswith(document_state):
                 raise GenerationContextRejectedError("generation context rejected")
             if "left" in content:
-                candidates = ("left-tag", "shared")
+                candidates = ("left-tag", "shared", "existing")
             elif "right" in content:
-                candidates = ("right-tag", "shared")
+                candidates = ("right-tag", "shared", "existing")
             else:
                 candidates = ("shared",)
             return json.dumps({"candidates": candidates})
@@ -536,6 +536,7 @@ def test_candidate_chat_splits_context_rejections() -> None:
     assert len(result) <= 4
     assert len(set(result)) == len(result)
     assert sum(candidate == "shared" for candidate in result) == 1
+    assert "existing" in result
 
 
 def test_candidate_chat_rejects_unsplittable_text() -> None:

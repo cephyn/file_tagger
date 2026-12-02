@@ -37,7 +37,6 @@ decide_tags = decide_tags_async
 DEFAULT_CANDIDATE_MODEL = "inkling-2-mini"
 DEFAULT_MAX_TAG_CANDIDATES = 24
 DEFAULT_SEMANTIC_RESULT_LIMIT = 12
-DEFAULT_GENERATION_CANDIDATE_QUOTA = 12
 DEFAULT_CONFIRMATION_THRESHOLD = 0.7
 
 T = TypeVar("T")
@@ -321,12 +320,7 @@ async def recommend_tags_async(
                 provider="gemini",
             )
             raise CloudCostConfirmationRequiredError(estimate)
-        reserved_generation_limit = max_candidates - existing_limit
-        generation_limit = (
-            min(DEFAULT_GENERATION_CANDIDATE_QUOTA, reserved_generation_limit)
-            if reserved_generation_limit
-            else max_candidates
-        )
+        generation_limit = max_candidates
         if not lmstudio_generation_role_batch:
             resolved_candidate_digest = await _model_digest(
                 selected_gateway,
@@ -342,9 +336,10 @@ async def recommend_tags_async(
                 digest=decision_model_digest,
             )
 
-        available_for_generation = min(
-            max_candidates - len(bounded_existing),
-            generation_limit,
+        available_for_generation = (
+            generation_limit
+            if len(bounded_existing) < max_candidates
+            else 0
         )
         generated: tuple[str, ...] = ()
         if available_for_generation > 0:
@@ -849,7 +844,7 @@ async def _generate_candidates(
     schema = CandidateEnvelope.model_json_schema()
     catalog_names: list[str] = []
     catalog_seen: set[str] = set()
-    for value in catalog:
+    for value in (*catalog, *existing):
         normalized = _display_tag(value)
         if normalized is None:
             continue
@@ -906,7 +901,7 @@ async def _generate_candidates(
             catalog=catalog,
         )
         merged: list[str] = []
-        seen = {_tag_key(tag) for tag in existing}
+        seen: set[str] = set()
         for candidate in (*left, *right):
             normalized = _display_tag(candidate)
             if normalized is None:
