@@ -66,8 +66,8 @@ class StructuredClaim(DomainRecord):
     evidence_quote: str = Field(
         min_length=1,
         description=(
-            "The complete full text of every chunk listed in chunk_ids; do not "
-            "quote individual sentences or other fragments."
+            "A verbatim excerpt of whole sentences copied from every chunk listed "
+            "in chunk_ids, or the complete chunk text."
         ),
     )
     chunk_ids: tuple[str, ...] = Field(min_length=1)
@@ -163,14 +163,14 @@ def parse_cited_answer(
                 "The model answer contains a claim without retrieved evidence."
             )
         if not all(
-            _quote_matches_full_evidence_chunk(
+            _quote_is_whole_sentence_excerpt(
                 raw_claim.evidence_quote,
                 citation.text,
             )
             for citation in resolved
         ):
             raise UncitedAnswerError(
-                "The model answer evidence quote is not the complete full cited chunk."
+                "The model answer evidence quote must be whole sentences copied verbatim from every cited chunk."
             )
         if not _claim_is_supported(raw_claim.text, raw_claim.evidence_quote):
             raise UncitedAnswerError(
@@ -266,10 +266,56 @@ def _claim_is_supported(claim: str, quote: str) -> bool:
     return bool(normalized_claim) and normalized_claim == normalized_quote
 
 
-def _quote_matches_full_evidence_chunk(quote: str, evidence_text: str) -> bool:
+def _quote_is_whole_sentence_excerpt(quote: str, evidence_text: str) -> bool:
     normalized_quote = _normalize_text(quote, strip_markers=False)
     normalized_evidence = _normalize_text(evidence_text, strip_markers=False)
-    return bool(normalized_quote) and normalized_quote == normalized_evidence
+    if not normalized_quote:
+        return False
+    if normalized_quote == normalized_evidence:
+        return True
+    if not _ends_with_sentence_terminator(normalized_quote):
+        return False
+    start = normalized_evidence.find(normalized_quote)
+    while start != -1:
+        end = start + len(normalized_quote)
+        if _starts_sentence(normalized_evidence, start) and (
+            end == len(normalized_evidence) or normalized_evidence[end] == " "
+        ):
+            return True
+        start = normalized_evidence.find(normalized_quote, start + 1)
+    return False
+
+
+_SENTENCE_TERMINATORS = frozenset(".!?")
+_SENTENCE_CLOSERS = "\"'”’)]"
+_NON_TERMINAL_ABBREVIATIONS = frozenset(
+    {
+        "al", "approx", "capt", "cf", "co", "dept", "dr", "etc", "fig", "gen",
+        "inc", "jr", "ltd", "ms", "mr", "mrs", "mt", "no", "pp", "prof", "sr",
+        "st", "vol", "vs",
+    }
+)
+
+
+def _ends_with_sentence_terminator(text: str) -> bool:
+    stripped = text.rstrip(_SENTENCE_CLOSERS + " ")
+    if not stripped or stripped[-1] not in _SENTENCE_TERMINATORS:
+        return False
+    if stripped[-1] != ".":
+        return True
+    words = stripped[:-1].split()
+    if not words:
+        return False
+    token = words[-1].lstrip("(\"'“‘[").casefold()
+    return len(token) > 1 and "." not in token and token not in _NON_TERMINAL_ABBREVIATIONS
+
+
+def _starts_sentence(text: str, start: int) -> bool:
+    if start == 0:
+        return True
+    if text[start - 1] != " ":
+        return False
+    return _ends_with_sentence_terminator(text[: start - 1])
 
 
 def _answer_is_supported(

@@ -5,6 +5,16 @@ from pathlib import Path
 from platformdirs import user_cache_path, user_config_path, user_data_path
 
 
+def _source_checkout_logs_dir() -> Path | None:
+    """Return the checkout's logs folder when running from a source checkout."""
+    checkout_root = Path(__file__).resolve().parents[3]
+    if (checkout_root / "pyproject.toml").is_file() and (
+        checkout_root / "src" / "file_tagger"
+    ).is_dir():
+        return checkout_root / "logs"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AppPaths:
     data_dir: Path
@@ -28,16 +38,18 @@ class AppPaths:
             data_dir = Path(override).expanduser().resolve()
             config_dir = data_dir / "config"
             cache_dir = data_dir / "cache"
+            logs_dir = data_dir / "logs"
         else:
             data_dir = user_data_path("file_tagger", appauthor=False).resolve()
             config_dir = user_config_path("file_tagger", appauthor=False).resolve()
             cache_dir = user_cache_path("file_tagger", appauthor=False).resolve()
+            logs_dir = _source_checkout_logs_dir() or data_dir / "logs"
 
         legacy_root = Path.cwd().resolve()
         return cls(
             data_dir=data_dir,
             config_dir=config_dir,
-            logs_dir=data_dir / "logs",
+            logs_dir=logs_dir,
             cache_dir=cache_dir,
             temp_dir=cache_dir / "extraction",
             database=data_dir / "file_tagger.sqlite3",

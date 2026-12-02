@@ -7,10 +7,11 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import inspect
 import json
+import logging
 import re
 import threading
 from typing import Any, Callable, Protocol, TypeAlias, TypeVar, cast
@@ -34,6 +35,7 @@ from ..domain.errors import (
 )
 from ..search.hybrid import SearchFilters
 from ..search.results import SearchCitation, SearchResult, make_result
+from ..tagging.decision_service import DecisionGateway
 from .citations import (
     CitedAnswer,
     NOT_FOUND_ANSWER,
@@ -42,6 +44,9 @@ from .citations import (
 )
 from .planner import DEFAULT_UNPROFILED_CONTEXT_LENGTH, SearchPlan
 from .planner import build_search_plan_async
+from .relevance import DEFAULT_RELEVANCE_TOP_K, filter_relevant_evidence_async
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_GENERATION_MODEL = "gemma4:e4b"
 DEFAULT_EVIDENCE_LIMIT = 24
@@ -123,6 +128,7 @@ class _SessionStateKey:
     markdown_context: str
     index_identity: IndexIdentity
     evidence_identity: str | None
+    scope_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +154,10 @@ class RagService:
         embedding_profile: ModelProfile | None = None,
         model_digest: str | None = None,
         index_version: str | None = None,
+        decision_gateway: DecisionGateway | None = None,
+        decision_model: str | None = None,
+        relevance_top_k: int = DEFAULT_RELEVANCE_TOP_K,
+        planner_model: str | None = None,
     ) -> None:
         if evidence_limit <= 0:
             raise ValueError("The evidence limit must be positive.")
@@ -155,6 +165,8 @@ class RagService:
             raise ValueError("The per-query search limit must be positive.")
         if max_sections_per_file <= 0:
             raise ValueError("The per-file evidence limit must be positive.")
+        if relevance_top_k <= 0:
+            raise ValueError("The relevance top-k must be positive.")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A generation model name is required.")
         if (
@@ -192,6 +204,10 @@ class RagService:
         self._embedding_profile = embedding_profile
         self._model_digest = model_digest
         self._index_version = index_version
+        self._decision_gateway = decision_gateway
+        self._decision_model = decision_model.strip() if decision_model else None
+        self._planner_model = planner_model.strip() if planner_model else None
+        self.relevance_top_k = relevance_top_k
         self._session_states: dict[str, _SessionState] = {}
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_registry_lock = threading.Lock()
@@ -292,6 +308,26 @@ class RagService:
                 retrieval_question=retrieval_question,
                 cancellation_check=cancellation_check,
             )
+        )
+
+    async def _apply_relevance_filter_async(
+        self,
+        question: str,
+        evidence: Sequence[SearchResult],
+    ) -> list[SearchResult]:
+        if not evidence:
+            return []
+        if self._decision_gateway is None or self._decision_model is None:
+            logger.warning(
+                "Relevance filter skipped: no decision model is configured."
+            )
+            return list(evidence)
+        return await filter_relevant_evidence_async(
+            self._decision_gateway,
+            self._decision_model,
+            query=question,
+            evidence=evidence,
+            top_k=self.relevance_top_k,
         )
 
     async def answer_question_async(
@@ -405,6 +441,11 @@ class RagService:
                             model=self.model,
                             fallback_model=None,
                         )
+                    elif self._planner_model is not None:
+                        planner_kwargs.update(
+                            model=self._planner_model,
+                            fallback_model=None,
+                        )
                     planned = self._planner(
                         original_question,
                         checked_context,
@@ -429,6 +470,10 @@ class RagService:
                             checked_session,
                             cancellation_check,
                         ),
+                    )
+                    selected = await self._apply_relevance_filter_async(
+                        original_question,
+                        selected,
                     )
                 previous_history = ()
                 version = previous_state.version if previous_state is not None else 0
@@ -470,8 +515,10 @@ class RagService:
         conversation_id: str | None = None,
         retrieval_question: str | None = None,
         cancellation_check: Callable[[], bool] | None = None,
+        scope_paths: Sequence[str] | None = None,
     ) -> AsyncIterator[str]:
         checked_question = _validate_question(question)
+        checked_scope = _checked_scope_paths(scope_paths)
         if not isinstance(markdown_context, str):
             if evidence is not None:
                 raise TypeError(
@@ -518,6 +565,7 @@ class RagService:
                 previous_state is not None
                 and previous_state.key.markdown_context == checked_context
                 and previous_state.key.index_identity == identity
+                and previous_state.key.scope_paths == checked_scope
             )
             original_question = (
                 explicit_retrieval_question
@@ -547,6 +595,7 @@ class RagService:
                 markdown_context=checked_context,
                 index_identity=identity,
                 evidence_identity=evidence_identity,
+                scope_paths=checked_scope,
             )
             reuse = previous_state is not None and previous_state.key == key
             if reuse:
@@ -566,6 +615,11 @@ class RagService:
                     if self.model == "gemini-4-hydrogen":
                         planner_kwargs.update(
                             model=self.model,
+                            fallback_model=None,
+                        )
+                    elif self._planner_model is not None:
+                        planner_kwargs.update(
+                            model=self._planner_model,
                             fallback_model=None,
                         )
                     planned = self._planner(
@@ -592,6 +646,11 @@ class RagService:
                             checked_session,
                             cancellation_check,
                         ),
+                        scope_paths=checked_scope,
+                    )
+                    selected = await self._apply_relevance_filter_async(
+                        original_question,
+                        selected,
                     )
                 previous_history = ()
                 version = previous_state.version if previous_state is not None else 0
@@ -771,6 +830,7 @@ async def execute_search_plan_async(
     limit: int = DEFAULT_EVIDENCE_LIMIT,
     max_sections_per_file: int = DEFAULT_MAX_SECTIONS_PER_FILE,
     cancellation_check: Callable[[], bool] | None = None,
+    scope_paths: Sequence[str] | None = None,
 ) -> tuple[SearchResult, ...]:
     if not isinstance(plan, SearchPlan):
         raise TypeError("plan must be a SearchPlan.")
@@ -786,6 +846,16 @@ async def execute_search_plan_async(
         raise asyncio.CancelledError
 
     selected_filters, retrieval_constraints = _plan_search_options(plan)
+    if scope_paths is not None:
+        # Checked scope paths replace the planner's path constraints.
+        # Path filters are OR'd, so merging would widen the scope.
+        checked_scope = _checked_scope_paths(scope_paths)
+        assert checked_scope is not None
+        selected_filters = replace(
+            selected_filters or SearchFilters(),
+            path=None,
+            paths=checked_scope,
+        )
     queries = tuple(
         dict.fromkeys(
             (*plan.exact_terms, *retrieval_constraints, *plan.paraphrase_queries)
@@ -1753,10 +1823,11 @@ def _answer_messages(
             "content": (
                 "Answer only from the indexed evidence below. Return JSON only in the "
                 "requested schema. Every factual claim must include chunk_ids and an "
-                "evidence_quote equal to the complete full text of every cited chunk, "
-                "including all punctuation and symbols. Never quote only a sentence or "
-                "fragment. The claim and every cited chunk must match that quote after "
-                "only Unicode NFKC, case, and whitespace normalization; never omit "
+                "evidence_quote that is whole sentences copied verbatim from every "
+                "cited chunk (starting and ending on sentence boundaries), including "
+                "all punctuation and symbols. The "
+                "claim must be supported by that quote after only Unicode NFKC, case, "
+                "and whitespace normalization; never omit "
                 "hedges, uncertainty, or negation. Put any visible source marker "
                 "immediately after the matching claim. Never invent chunk IDs, quotes, "
                 "citations, facts, or files. "
@@ -1895,6 +1966,17 @@ def _validate_question(question: str) -> str:
         raise ValueError(
             f"A question must not exceed {MAX_QUESTION_LENGTH} characters."
         )
+    return checked
+
+
+def _checked_scope_paths(scope_paths: Sequence[str] | None) -> tuple[str, ...] | None:
+    if scope_paths is None:
+        return None
+    checked = tuple(
+        path.strip() for path in scope_paths if isinstance(path, str) and path.strip()
+    )
+    if not checked:
+        raise ValueError("The search scope must name at least one file.")
     return checked
 
 

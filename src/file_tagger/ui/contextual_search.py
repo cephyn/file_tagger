@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -29,6 +30,7 @@ from ..utils import open_file
 class ContextualSearchSubmission:
     question: str
     context_file: Path | None = None
+    scope_paths: tuple[str, ...] | None = None
 
 
 _ACTIVE_CONTEXTUAL_SEARCH_WORKERS: set[ContextualSearchWorker] = set()
@@ -90,6 +92,11 @@ class ContextualSearchWorker(QThread):
                 )
 
             answer = None
+            scope_kwargs: dict[str, object] = (
+                {"scope_paths": self.submission.scope_paths}
+                if self.submission.scope_paths is not None
+                else {}
+            )
             if callable(stream_method):
                 async def consume_stream() -> object | None:
                     nonlocal answer
@@ -100,18 +107,22 @@ class ContextualSearchWorker(QThread):
                                 markdown_context,
                                 conversation_id=self._session_id,
                                 cancellation_check=self._cancel_requested.is_set,
+                                **scope_kwargs,
                             )
                         except TypeError:
+                            # Keep the scope on retry: dropping it would widen the search.
                             stream = stream_method(
                                 self.submission.question,
                                 markdown_context,
                                 conversation_id=self._session_id,
+                                **scope_kwargs,
                             )
                     else:
                         stream = stream_method(
                             self.submission.question,
                             markdown_context,
                             session_id=self._session_id,
+                            **scope_kwargs,
                         )
                     async for fragment in stream:
                         if self._cancel_requested.is_set():
@@ -193,11 +204,15 @@ class ContextualSearchDialog(QDialog):
         readiness: Any | None = None,
         runtime: Any | None = None,
         readiness_report: Any | None = None,
+        scope_paths: Sequence[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.modern_runtime = modern_runtime or runtime
         self.rag_service = rag_service
         self._context_file: Path | None = None
+        self._scope_paths: tuple[str, ...] | None = (
+            tuple(scope_paths) if scope_paths is not None else None
+        )
         self._worker: ContextualSearchWorker | None = None
         self._worker_generation = 0
         self._session_id = f"ui:{uuid.uuid4().hex}"
@@ -215,6 +230,14 @@ class ContextualSearchDialog(QDialog):
         self.setWindowTitle("Contextual Markdown Search")
         self.resize(760, 620)
         layout = QVBoxLayout(self)
+
+        if self._scope_paths is not None:
+            scope_count = len(self._scope_paths)
+            scope_label = QLabel(
+                f"Searching only the {scope_count} checked file(s)."
+            )
+            scope_label.setWordWrap(True)
+            layout.addWidget(scope_label)
 
         layout.addWidget(QLabel("Question"))
         self.question = QLineEdit()
@@ -237,6 +260,16 @@ class ContextualSearchDialog(QDialog):
         self.submission_button = QPushButton("Submit")
         self.submission_button.clicked.connect(self.submit)
         layout.addWidget(self.submission_button)
+
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.hide()
+        layout.addWidget(self.status_label)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
 
         layout.addWidget(QLabel("Answer"))
         self.answer_output = QTextEdit()
@@ -335,6 +368,7 @@ class ContextualSearchDialog(QDialog):
         return ContextualSearchSubmission(
             question=self.question.text().strip(),
             context_file=self._context_file,
+            scope_paths=self._scope_paths,
         )
 
     def submit(self) -> ContextualSearchSubmission | None:
@@ -361,6 +395,7 @@ class ContextualSearchDialog(QDialog):
         self.answer_output.clear()
         self.citations_list.clear()
         self.evidence_list.clear()
+        self._set_busy("Searching indexed files and checking relevance…")
         worker = ContextualSearchWorker(
             service,
             submission,
@@ -411,7 +446,19 @@ class ContextualSearchDialog(QDialog):
     ) -> None:
         if not self._is_current_worker(worker, generation):
             return
+        self._set_busy("Writing answer…")
         self.answer_output.insertPlainText(chunk)
+
+    def _set_busy(self, message: str | None) -> None:
+        """Show a busy indicator with a status message, or hide both when message is None."""
+        if message is None:
+            self.status_label.clear()
+            self.status_label.hide()
+            self.progress_bar.hide()
+            return
+        self.status_label.setText(message)
+        self.status_label.show()
+        self.progress_bar.show()
 
     def _is_current_worker(
         self,
@@ -432,6 +479,7 @@ class ContextualSearchDialog(QDialog):
         if worker is not None and generation is not None:
             if not self._is_current_worker(worker, generation):
                 return
+        self._set_busy(None)
         self.submission_button.setEnabled(True)
 
     def _search_failed(
@@ -443,6 +491,7 @@ class ContextualSearchDialog(QDialog):
         if worker is not None and generation is not None:
             if not self._is_current_worker(worker, generation):
                 return
+        self._set_busy(None)
         QMessageBox.warning(self, "Contextual search failed", str(exc))
         self.submission_button.setEnabled(True)
 
@@ -453,6 +502,7 @@ class ContextualSearchDialog(QDialog):
     ) -> None:
         if not self._is_current_worker(worker, generation):
             return
+        self._set_busy(None)
         self.submission_button.setEnabled(True)
 
     def _worker_finished(
@@ -463,9 +513,11 @@ class ContextualSearchDialog(QDialog):
         _ACTIVE_CONTEXTUAL_SEARCH_WORKERS.discard(worker)
         if generation is not None and self._is_current_worker(worker, generation):
             self._worker = None
+            self._set_busy(None)
             self.submission_button.setEnabled(True)
         elif worker is self._worker and generation is None:
             self._worker = None
+            self._set_busy(None)
             self.submission_button.setEnabled(True)
 
     def _render_citations(

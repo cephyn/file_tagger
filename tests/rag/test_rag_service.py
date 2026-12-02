@@ -14,9 +14,11 @@ from file_tagger.domain.contracts import ModelProfile
 from file_tagger.domain.errors import (
     GenerationContextRejectedError,
     GeminiUnavailableError,
+    OllamaUnavailableError,
     StructuredOutputError,
 )
 from file_tagger.rag.planner import SearchPlan
+from file_tagger.rag.relevance import filter_relevant_evidence_async
 from file_tagger.rag.service import (
     NOT_FOUND_ANSWER,
     RagService,
@@ -214,6 +216,60 @@ def test_gemini_rag_routes_planning_embedding_and_generation_gateways() -> None:
     ]
     assert [call["model"] for call in generation_gateway.chat_calls] == [
         "gemini-4-hydrogen"
+    ]
+
+
+def test_planner_model_override_is_used_for_planning() -> None:
+    planner_calls: list[dict[str, Any]] = []
+    evidence = _evidence()
+
+    def recording_planner(
+        question: str,
+        markdown_context: str = "",
+        *,
+        gateway: Any | None = None,
+        model: str | None = None,
+        fallback_model: str | None = None,
+    ) -> SearchPlan:
+        planner_calls.append({"model": model, "fallback_model": fallback_model})
+        return SearchPlan(
+            question=question,
+            intent_names=("encounters",),
+            exact_terms=("temple",),
+            paraphrase_queries=("temple guardians",),
+            evidence_categories=("encounters",),
+        )
+
+    class FakeSearch:
+        def search(self, query: str, **kwargs: Any) -> tuple[SearchResult, ...]:
+            return evidence
+
+    claim = "A dragon guards the flooded temple."
+    service = RagService(
+        search=FakeSearch(),
+        gateway=ProfiledFakeModel(
+            json.dumps(
+                {
+                    "answer": claim,
+                    "claims": [
+                        {
+                            "text": claim,
+                            "evidence_quote": claim,
+                            "chunk_ids": [evidence[0].chunk_id],
+                        }
+                    ],
+                }
+            )
+        ),
+        planner=recording_planner,
+        model="gemma-4-e2b",
+        planner_model="gemma-4-e2b",
+    )
+
+    service.answer_question("Find encounters", markdown_context="")
+
+    assert planner_calls == [
+        {"model": "gemma-4-e2b", "fallback_model": None}
     ]
 
 
@@ -643,7 +699,7 @@ def test_structured_answer_rejects_grouped_marker_with_different_full_quote() ->
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete full cited chunk"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question(
             "Find suitable encounters",
             (first, second),
@@ -721,7 +777,7 @@ def test_structured_claim_requires_quote_to_match_every_cited_chunk() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete full cited chunk"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("Describe the guards", (dragon, knight), gateway=fake_model)
 
 
@@ -794,7 +850,7 @@ def test_structured_quote_preserves_percent_symbol_from_cited_chunk() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete full cited chunk"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("What is the success rate?", evidence, gateway=fake_model)
 
 
@@ -1163,11 +1219,11 @@ def test_structured_claim_rejects_incomplete_evidence_sentence(
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("When did the witness leave?", evidence, gateway=fake_model)
 
 
-def test_structured_claim_rejects_complete_middle_evidence_sentence() -> None:
+def test_structured_claim_accepts_whole_middle_evidence_sentence() -> None:
     quote = "The witness may have left before dawn."
     evidence = (
         make_result(
@@ -1199,8 +1255,9 @@ def test_structured_claim_rejects_complete_middle_evidence_sentence() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
-        answer_question("When did the witness leave?", evidence, gateway=fake_model)
+    answer = answer_question("When did the witness leave?", evidence, gateway=fake_model)
+
+    assert answer.claims[0].evidence_quote == quote
 
 
 def test_structured_claim_accepts_full_chunk_text_beyond_display_snippet() -> None:
@@ -1242,14 +1299,14 @@ def test_structured_claim_accepts_full_chunk_text_beyond_display_snippet() -> No
     assert answer.claims[0].evidence_quote == full_text
     prompt = fake_model.chat_calls[0]["messages"][-1]["content"]
     assert full_text in prompt
-    assert "complete full text of every cited chunk" in (
-        fake_model.chat_calls[0]["messages"][0]["content"]
-    )
+    assert "whole sentences" in fake_model.chat_calls[0]["messages"][0]["content"]
     schema = json.dumps(fake_model.chat_calls[0]["schema"])
-    assert "complete full text of every chunk" in schema
+    assert "or the complete chunk text" in schema
 
 
-def test_structured_claim_rejects_quote_omitting_later_qualifier() -> None:
+def test_structured_claim_accepts_whole_sentence_omitting_later_qualifier() -> None:
+    # Whole-sentence quotes are accepted even when a later sentence qualifies
+    # them; claim/quote equality is the only guard against over-claiming.
     qualifier = "However, it was not approved for production use."
     full_text = (
         "The release was approved. "
@@ -1284,8 +1341,9 @@ def test_structured_claim_rejects_quote_omitting_later_qualifier() -> None:
     )
 
     assert qualifier not in evidence[0].citations[0].excerpt
-    with pytest.raises(UncitedAnswerError, match="complete"):
-        answer_question("Was the release approved?", evidence, gateway=fake_model)
+    answer = answer_question("Was the release approved?", evidence, gateway=fake_model)
+
+    assert answer.claims[0].evidence_quote == quote
 
 
 def test_structured_claim_requires_full_chunk_for_abbreviation_split() -> None:
@@ -1316,7 +1374,7 @@ def test_structured_claim_requires_full_chunk_for_abbreviation_split() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("Who recorded the observation?", evidence, gateway=fake_model)
 
 
@@ -1348,7 +1406,7 @@ def test_structured_claim_rejects_unlisted_abbreviation_sentence_fragment() -> N
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("What is the highest mountain?", evidence, gateway=fake_model)
 
 
@@ -1383,7 +1441,7 @@ def test_structured_claim_rejects_partial_neighboring_sentences() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("When did the witness leave?", evidence, gateway=fake_model)
 
 
@@ -1415,7 +1473,7 @@ def test_structured_claim_requires_full_excerpt_when_delimiters_are_uncertain() 
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("What is the gate status?", evidence, gateway=fake_model)
 
 
@@ -1541,7 +1599,7 @@ def test_structured_claim_with_quote_not_in_cited_chunk_is_rejected() -> None:
         )
     )
 
-    with pytest.raises(UncitedAnswerError, match="complete full cited chunk"):
+    with pytest.raises(UncitedAnswerError, match="whole sentences"):
         answer_question("Find suitable encounters", evidence, gateway=fake_model)
 
 
@@ -2076,6 +2134,54 @@ def test_search_plan_applies_typed_filters_and_postfilters_exclusions() -> None:
         path="reports",
         file_types=("pdf",),
     )
+
+
+def test_scope_paths_replace_planner_path_constraints() -> None:
+    wanted = _result("wanted", r"C:\reports\wanted.pdf", 1, 0.9)
+    search = FakeSearch({"atlas": (wanted,)})
+    recorded: list[object] = []
+    original_search = search.search
+
+    def recording_search(
+        query: str,
+        query_embedding: Sequence[float] | None = None,
+        *,
+        limit: int = 10,
+        filters: object | None = None,
+        model_digest: str | None = None,
+        index_version: str | None = None,
+    ) -> tuple[SearchResult, ...]:
+        del query_embedding, model_digest, index_version
+        recorded.append(filters)
+        return original_search(query, limit=limit)
+
+    search.search = recording_search  # type: ignore[method-assign]
+    plan = SearchPlan(
+        question="Find the atlas report",
+        intent_names=("reports",),
+        exact_terms=("atlas",),
+        paraphrase_queries=("atlas",),
+        filters=("path: reports", "tag: work", "file type: pdf"),
+        normalized_constraints=("tag: finance",),
+        exclusions=("classified",),
+        evidence_categories=("reports",),
+    )
+
+    asyncio.run(
+        execute_search_plan_async(
+            plan,
+            search,
+            scope_paths=(r"C:\checked\a.pdf", r"C:\checked\b.pdf"),
+        )
+    )
+
+    assert recorded
+    for applied in recorded:
+        assert applied == SearchFilters(
+            tags=("work", "finance"),
+            paths=(r"C:\checked\a.pdf", r"C:\checked\b.pdf"),
+            file_types=("pdf",),
+        )
 
 
 def test_search_plan_keeps_multiple_allowed_paths_as_filters() -> None:
@@ -3032,3 +3138,349 @@ def _result(
         rank=1,
         score=score,
     )
+
+
+class FakeDecisionGateway:
+    """Returns a scripted score per chunk; a callable script may also raise."""
+
+    provider = "fake"
+
+    def __init__(self, scores: Mapping[str, float | Exception]) -> None:
+        self._scores = dict(scores)
+        self.calls: list[str] = []
+
+    async def system_one(
+        self,
+        model: str,
+        *,
+        state: Mapping[str, Any],
+        questions: Sequence[Mapping[str, Any]],
+        keep_alive: str | None = None,
+    ) -> Mapping[str, Any]:
+        chunk = str(state).removeprefix("Evidence from ").removesuffix(".")
+        self.calls.append(chunk)
+        value = self._scores.get(chunk, 0.0)
+        if isinstance(value, Exception):
+            raise value
+        low = min(int(value), 3)
+        high = min(low + 1, 3)
+        high_weight = value - low if high != low else 0.0
+        probabilities = {"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.0}
+        probabilities[str(low)] = 1.0 - high_weight
+        probabilities[str(high)] += high_weight
+        return {
+            "answers": {
+                "relevance": {
+                    "type": "score",
+                    "legend": {"0": "no", "1": "weak", "2": "partial", "3": "direct"},
+                    "probabilities": probabilities,
+                    "score": value,
+                    "confidence": 1.0,
+                }
+            }
+        }
+
+
+def _relevance_evidence(*pairs: tuple[str, str]) -> list[SearchResult]:
+    return [
+        _result(chunk_id, path, 1, 1.0) for chunk_id, path in pairs
+    ]
+
+
+def test_relevance_filter_drops_files_whose_best_chunk_is_a_no() -> None:
+    gateway = FakeDecisionGateway({"a": 3.0, "b": 0.0, "c": 1.0})
+    evidence = _relevance_evidence(("a", "a.md"), ("b", "b.md"), ("c", "c.md"))
+
+    kept = asyncio.run(
+        filter_relevant_evidence_async(
+            gateway,
+            "decision-model",
+            query="dragons",
+            evidence=evidence,
+        )
+    )
+
+    assert [result.path for result in kept] == ["a.md"]
+
+
+def test_relevance_filter_keeps_file_when_any_chunk_passes() -> None:
+    gateway = FakeDecisionGateway({"weak": 1.0, "strong": 2.5})
+    evidence = [
+        _result("weak", "dragon.md", 1, 1.0),
+        _result("strong", "dragon.md", 2, 0.9),
+    ]
+
+    kept = asyncio.run(
+        filter_relevant_evidence_async(
+            gateway,
+            "decision-model",
+            query="dragons",
+            evidence=evidence,
+        )
+    )
+
+    assert [result.chunk_id for result in kept] == ["weak", "strong"]
+
+
+def test_relevance_filter_keeps_chunks_with_malformed_answers() -> None:
+    gateway = FakeDecisionGateway({"bad": ValueError("malformed")})
+    evidence = _relevance_evidence(("bad", "bad.md"))
+
+    kept = asyncio.run(
+        filter_relevant_evidence_async(
+            gateway,
+            "decision-model",
+            query="dragons",
+            evidence=evidence,
+        )
+    )
+
+    assert [result.path for result in kept] == ["bad.md"]
+
+
+def test_relevance_filter_keeps_remaining_candidates_when_model_unavailable() -> None:
+    gateway = FakeDecisionGateway(
+        {"first": 0.0, "second": OllamaUnavailableError("down")}
+    )
+    evidence = _relevance_evidence(
+        ("first", "first.md"),
+        ("second", "second.md"),
+        ("third", "third.md"),
+    )
+
+    kept = asyncio.run(
+        filter_relevant_evidence_async(
+            gateway,
+            "decision-model",
+            query="dragons",
+            evidence=evidence,
+        )
+    )
+
+    assert [result.path for result in kept] == ["second.md", "third.md"]
+    assert gateway.calls == ["first", "second"]
+
+
+def test_relevance_filter_leaves_candidates_beyond_top_k_unscored() -> None:
+    gateway = FakeDecisionGateway({"a": 3.0, "b": 3.0})
+    evidence = _relevance_evidence(("a", "a.md"), ("b", "b.md"), ("c", "c.md"))
+
+    kept = asyncio.run(
+        filter_relevant_evidence_async(
+            gateway,
+            "decision-model",
+            query="dragons",
+            evidence=evidence,
+            top_k=2,
+        )
+    )
+
+    assert gateway.calls == ["a", "b"]
+    assert [result.path for result in kept] == ["a.md", "b.md", "c.md"]
+
+
+class _PassthroughPlanner:
+    async def __call__(
+        self,
+        question: str,
+        markdown_context: str,
+        *,
+        gateway: FakeModel,
+    ) -> SearchPlan:
+        del markdown_context, gateway
+        return _plan(question)
+
+
+def _cite_chunk_json(chunk_id: str) -> str:
+    sentence = f"Evidence from {chunk_id}."
+    return json.dumps(
+        {
+            "answer": sentence,
+            "claims": [
+                {
+                    "text": sentence,
+                    "evidence_quote": sentence,
+                    "chunk_ids": [chunk_id],
+                }
+            ],
+        }
+    )
+
+
+def _prompt_text(model: FakeModel, call: int = 0) -> str:
+    return "\n".join(
+        str(message["content"]) for message in model.chat_calls[call]["messages"]
+    )
+
+
+def _relevance_service(
+    search: FakeSearch,
+    model: FakeModel,
+    decisions: FakeDecisionGateway,
+    decision_model: str | None = "decision-model",
+) -> RagService:
+    return RagService(
+        search=search,
+        gateway=model,
+        planner=_PassthroughPlanner(),
+        decision_gateway=decisions,
+        decision_model=decision_model,
+    )
+
+
+def test_relevance_filter_removes_rejected_files_before_chat() -> None:
+    search = FakeSearch(
+        {
+            "dragons": (
+                _result("keep", "keep.md", 1, 0.9),
+                _result("drop", "drop.md", 1, 0.8),
+            )
+        }
+    )
+    model = FakeModel(_cite_chunk_json("keep"))
+    decisions = FakeDecisionGateway({"keep": 3.0, "drop": 0.0})
+    service = _relevance_service(search, model, decisions)
+
+    service.answer_question("dragons", markdown_context="# Encounter", session_id="filtered")
+
+    assert "Evidence from keep." in _prompt_text(model)
+    assert "Evidence from drop." not in _prompt_text(model)
+
+
+def test_all_rejected_evidence_returns_not_found_without_chat() -> None:
+    search = FakeSearch({"dragons": (_result("drop", "drop.md", 1, 0.9),)})
+    model = FakeModel(_cite_chunk_json("drop"))
+    decisions = FakeDecisionGateway({"drop": 0.0})
+    service = _relevance_service(search, model, decisions)
+
+    answer = service.answer_question(
+        "dragons",
+        markdown_context="# Encounter",
+        session_id="all-rejected",
+    )
+
+    assert answer.answer == NOT_FOUND_ANSWER
+    assert model.chat_calls == []
+
+
+def test_relevance_filter_is_skipped_without_decision_model() -> None:
+    search = FakeSearch(
+        {
+            "dragons": (
+                _result("keep", "keep.md", 1, 0.9),
+                _result("drop", "drop.md", 1, 0.8),
+            )
+        }
+    )
+    model = FakeModel(_cite_chunk_json("keep"))
+    decisions = FakeDecisionGateway({"drop": 0.0})
+    service = _relevance_service(search, model, decisions, decision_model=None)
+
+    service.answer_question("dragons", markdown_context="# Encounter", session_id="no-model")
+
+    assert decisions.calls == []
+    assert "Evidence from drop." in _prompt_text(model)
+
+
+def test_follow_up_reuses_filtered_evidence_without_rescoring() -> None:
+    search = FakeSearch(
+        {
+            "dragons": (
+                _result("keep", "keep.md", 1, 0.9),
+                _result("drop", "drop.md", 1, 0.8),
+            )
+        }
+    )
+    model = FakeModel(_cite_chunk_json("keep"))
+    decisions = FakeDecisionGateway({"keep": 3.0, "drop": 0.0})
+    service = _relevance_service(search, model, decisions)
+
+    service.answer_question("dragons", markdown_context="# Encounter", session_id="follow-up")
+    scored_calls = len(decisions.calls)
+    service.answer_question(
+        "What guards it?",
+        markdown_context="# Encounter",
+        session_id="follow-up",
+    )
+
+    assert len(decisions.calls) == scored_calls
+    assert "Evidence from drop." not in _prompt_text(model, call=1)
+
+
+def test_stream_scope_change_searches_again_and_same_scope_reuses() -> None:
+    search = FakeSearch({"dragons": (_result("keep", "keep.md", 1, 0.9),)})
+    recorded: list[object] = []
+    original_search = search.search
+
+    def recording_search(
+        query: str,
+        query_embedding: Sequence[float] | None = None,
+        *,
+        limit: int = 10,
+        filters: object | None = None,
+        model_digest: str | None = None,
+        index_version: str | None = None,
+    ) -> tuple[SearchResult, ...]:
+        del query_embedding, model_digest, index_version
+        recorded.append(filters)
+        return original_search(query, limit=limit)
+
+    search.search = recording_search  # type: ignore[method-assign]
+    model = FakeModel(_cite_chunk_json("keep"))
+    service = RagService(
+        search=search,
+        gateway=model,
+        planner=_PassthroughPlanner(),
+    )
+
+    async def ask(scope: tuple[str, ...]) -> None:
+        async for _ in service.answer_question_stream_async(
+            "dragons",
+            markdown_context="# Encounter",
+            session_id="scope-reuse",
+            scope_paths=scope,
+        ):
+            pass
+
+    first_scope = (r"C:\checked\a.md",)
+    second_scope = (r"C:\checked\b.md",)
+    asyncio.run(ask(first_scope))
+    after_first = len(recorded)
+    assert after_first > 0
+
+    asyncio.run(ask(second_scope))
+    assert len(recorded) > after_first
+    for applied in recorded[after_first:]:
+        assert applied == SearchFilters(paths=second_scope)
+
+    after_second = len(recorded)
+    asyncio.run(ask(second_scope))
+    assert len(recorded) == after_second
+
+
+def test_stream_relevance_filter_removes_rejected_files_before_chat() -> None:
+    search = FakeSearch(
+        {
+            "dragons": (
+                _result("keep", "keep.md", 1, 0.9),
+                _result("drop", "drop.md", 1, 0.8),
+            )
+        }
+    )
+    model = FakeModel(_cite_chunk_json("keep"))
+    decisions = FakeDecisionGateway({"keep": 3.0, "drop": 0.0})
+    service = _relevance_service(search, model, decisions)
+
+    async def collect() -> list[str]:
+        return [
+            fragment
+            async for fragment in service.answer_question_stream_async(
+                "dragons",
+                markdown_context="# Encounter",
+                session_id="stream-filter",
+            )
+        ]
+
+    asyncio.run(collect())
+
+    assert "Evidence from drop." not in _prompt_text(model)

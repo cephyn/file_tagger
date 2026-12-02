@@ -15,7 +15,11 @@ from typing import Any
 from sqlalchemy import select, text
 import pytest
 
-from file_tagger.domain.contracts import HardwareReport, ModelProfile
+from file_tagger.domain.contracts import (
+    HardwareReport,
+    LMStudioReadiness,
+    ModelProfile,
+)
 from file_tagger.extraction.docling_adapter import ExtractedDocument, ExtractedPage
 from file_tagger.indexing.repository import IndexingRepository
 from file_tagger.indexing.service import IndexingService
@@ -2236,6 +2240,271 @@ def test_modern_runtime_sync_updates_tags_and_exact_file_associations(
         assert session.scalar(select(Tag).where(Tag.name == "reference")) is None
 
 
+def test_readiness_listener_receives_checking_then_ready(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": "generation-a",
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(paths, object(), config=config)
+    generation = ModelProfile(
+        role="generation",
+        model="generation-a",
+        digest="sha256:generation-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    report = ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(generation,),
+        selected_models=RequiredModels(generation=generation.model),
+        lm_studio=LMStudioReadiness(
+            available=True,
+            base_url="http://localhost:1234/v1",
+        ),
+    )
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    runtime.start_readiness().result(timeout=5)
+
+    assert [state.status for state in states] == ["checking", "ready"]
+    assert states[-1].report is report
+    assert states[-1].reason is None
+
+
+def test_readiness_listener_publishes_error_without_session_factory(
+    tmp_path, monkeypatch
+) -> None:
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), None)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    assert runtime.start_readiness().result(timeout=5) is None
+
+    assert [state.status for state in states] == ["error"]
+    assert states[0].report is None
+    assert states[0].reason
+
+
+def test_late_readiness_listener_receives_last_published_state(
+    tmp_path, monkeypatch
+) -> None:
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), None)
+    assert runtime.start_readiness().result(timeout=5) is None
+
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    assert [state.status for state in states] == ["error"]
+
+
+def test_readiness_listener_publishes_no_models_without_selections(
+    tmp_path, monkeypatch
+) -> None:
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": None,
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(
+        _paths(tmp_path, monkeypatch),
+        object(),
+        config=config,
+    )
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return ReadinessReport(ready=False, provider="lmstudio")
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    runtime.start_readiness().result(timeout=5)
+
+    assert [state.status for state in states] == ["checking", "no_models"]
+
+
+def test_readiness_listener_publishes_not_ready_for_unready_report(
+    tmp_path, monkeypatch
+) -> None:
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": "generation-a",
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), object(), config=config)
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return ReadinessReport(ready=False, provider="lmstudio")
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    runtime.start_readiness().result(timeout=5)
+
+    assert [state.status for state in states] == ["checking", "not_ready"]
+    assert states[-1].report is not None
+
+
+def test_readiness_listener_publishes_error_when_check_raises(
+    tmp_path, monkeypatch
+) -> None:
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": "generation-a",
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), object(), config=config)
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    runtime.start_readiness().result(timeout=5)
+
+    assert [state.status for state in states] == ["checking", "error"]
+    assert states[-1].reason == "RuntimeError: modern readiness is unavailable."
+
+
+def test_readiness_listener_ignores_superseded_check(tmp_path, monkeypatch) -> None:
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": "generation-a",
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), object(), config=config)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    call_count = 0
+
+    async def check_readiness(gateway, required):
+        nonlocal call_count
+        del gateway, required
+        call_count += 1
+        if call_count == 1:
+            first_started.set()
+            release_first.wait(timeout=5)
+            return ReadinessReport(ready=False, provider="lmstudio")
+        return ReadinessReport(
+            ready=True,
+            provider="lmstudio",
+            lm_studio=LMStudioReadiness(
+                available=True,
+                base_url="http://localhost:1235/v1",
+            ),
+        )
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    states: list = []
+    runtime.add_readiness_listener(states.append)
+
+    stale_start = runtime.start_readiness()
+    stale_thread = runtime._readiness_thread
+    assert first_started.wait(timeout=5)
+    runtime.start_readiness().result(timeout=5)
+    release_first.set()
+    stale_start.result(timeout=5)
+    assert stale_thread is not None
+    stale_thread.join(timeout=5)
+
+    assert [state.status for state in states] == ["checking", "checking", "ready"]
+
+
+def test_readiness_future_resolves_after_terminal_state_is_published(
+    tmp_path, monkeypatch
+) -> None:
+    config = SimpleNamespace(
+        get_lmstudio_models=lambda: {
+            "generation": "generation-a",
+            "decision": None,
+            "embedding": None,
+        }
+    )
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), object(), config=config)
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return ReadinessReport(
+            ready=True,
+            provider="lmstudio",
+            lm_studio=LMStudioReadiness(
+                available=True,
+                base_url="http://localhost:1235/v1",
+            ),
+        )
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    future_holder: dict[str, Future] = {}
+    future_ready = threading.Event()
+    future_done_during_ready: list[bool] = []
+
+    def listener(state) -> None:
+        if state.status == "ready":
+            future_ready.wait(timeout=5)
+            future_done_during_ready.append(future_holder["future"].done())
+
+    runtime.add_readiness_listener(listener)
+    future_holder["future"] = runtime.start_readiness()
+    future_ready.set()
+    future_holder["future"].result(timeout=5)
+
+    assert future_done_during_ready == [False]
+
+
+def test_failing_readiness_listener_is_logged_and_does_not_block_others(
+    tmp_path, monkeypatch
+) -> None:
+    from file_tagger import modern_context
+
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), None)
+
+    def broken_listener(state) -> None:
+        raise RuntimeError(f"listener broke on {state.status}")
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        modern_context.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+    states: list = []
+    runtime.add_readiness_listener(broken_listener)
+    runtime.add_readiness_listener(states.append)
+
+    runtime.start_readiness().result(timeout=5)
+
+    assert [state.status for state in states] == ["error"]
+    assert warnings == ["A readiness state listener failed."]
+
+
 def test_readiness_thread_does_not_block_runtime_initialization(
     tmp_path, monkeypatch
 ) -> None:
@@ -2897,6 +3166,59 @@ def test_modern_runtime_reuses_contextual_rag_service_for_conversation(
     assert len(created) == 1
 
 
+def test_contextual_rag_search_identity_uses_embedding_digest(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeSession:
+        def close(self) -> None:
+            pass
+
+    class FakeFactory:
+        def __call__(self):
+            return FakeSession()
+
+    class FakeSearch:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+    class FakeRag:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("file_tagger.modern_context.HybridSearch", FakeSearch)
+    monkeypatch.setattr("file_tagger.modern_context.RagService", FakeRag)
+
+    runtime = ModernRuntime(_paths(tmp_path, monkeypatch), FakeFactory())
+    profile = ModelProfile(
+        role="embedding",
+        model="embedding-active",
+        digest="sha256:embedding",
+        context_length=4096,
+        capabilities=("embedding",),
+        dimensions=768,
+    )
+    generation = ModelProfile(
+        role="generation",
+        model="generation-active",
+        digest="sha256:generation",
+        context_length=4096,
+        capabilities=("completion",),
+    )
+
+    runtime._get_contextual_rag_service(
+        "conversation-1",
+        profile=profile,
+        generation_profile=generation,
+    )
+
+    # Search results are indexed by the embedding digest; the generation
+    # digest must never be used as the index identity.
+    assert captured["model_digest"] == "sha256:embedding"
+
+
 def test_modern_runtime_search_reports_unavailable_without_active_profile(
     tmp_path, monkeypatch
 ) -> None:
@@ -2904,6 +3226,111 @@ def test_modern_runtime_search_reports_unavailable_without_active_profile(
 
     with pytest.raises(ModernSearchUnavailable):
         runtime.search_content("query")
+
+
+def _ready_embedding_report() -> ReadinessReport:
+    selected = RequiredModels(
+        embedding="embedding-a",
+        decision="decision-a",
+        generation="generation-a",
+    )
+    return ReadinessReport(
+        ready=True,
+        provider="lmstudio",
+        profiles=(
+            ModelProfile(
+                role="embedding",
+                model="embedding-a",
+                digest="sha256:embedding-a",
+                context_length=8192,
+                dimensions=768,
+                capabilities=("embedding",),
+            ),
+            ModelProfile(
+                role="decision",
+                model="decision-a",
+                digest="sha256:decision-a",
+                context_length=8192,
+                capabilities=("systemone",),
+            ),
+            ModelProfile(
+                role="generation",
+                model="generation-a",
+                digest="sha256:generation-a",
+                context_length=8192,
+                capabilities=("completion",),
+            ),
+        ),
+        selected_models=selected,
+    )
+
+
+def test_search_waits_for_in_flight_readiness_check(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    paths.ensure_directories()
+    upgrade_database(paths.database)
+    runtime = ModernRuntime(
+        paths,
+        create_session_factory(paths.database),
+        config=ProviderConfig(paths),
+    )
+    report = _ready_embedding_report()
+    check_started = threading.Event()
+    release_check = threading.Event()
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        check_started.set()
+        release_check.wait(timeout=5)
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    monkeypatch.setattr(
+        "file_tagger.modern_context.execute_search_plan",
+        lambda *args, **kwargs: [],
+    )
+
+    runtime.start_readiness()
+    assert check_started.wait(timeout=5)
+    release = threading.Timer(0.05, release_check.set)
+    release.start()
+    try:
+        assert not runtime.search_content("query")
+    finally:
+        release.cancel()
+
+    assert runtime.embedding_profile is not None
+
+
+def test_search_starts_readiness_check_when_state_is_stale_unavailable(
+    tmp_path, monkeypatch
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    paths.ensure_directories()
+    upgrade_database(paths.database)
+    runtime = ModernRuntime(
+        paths,
+        create_session_factory(paths.database),
+        config=ProviderConfig(paths),
+    )
+    report = _ready_embedding_report()
+    checks: list[str] = []
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        checks.append("checked")
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    monkeypatch.setattr(
+        "file_tagger.modern_context.execute_search_plan",
+        lambda *args, **kwargs: [],
+    )
+    runtime._unavailable_reason = "RuntimeError: modern readiness is unavailable."
+
+    assert not runtime.search_content("query")
+    assert checks == ["checked"]
+    assert runtime._unavailable_reason is None
 
 
 def test_manager_content_search_never_constructs_legacy_vector_search(
@@ -2948,9 +3375,104 @@ def test_manager_content_search_never_constructs_legacy_vector_search(
     finally:
         source.unlink(missing_ok=True)
 
-    assert calls == [("modern", (), True, 20)]
+    assert calls == [("modern", (), True, 10)]
     assert manager.current_search_results[0]["summary"] == "modern result"
     assert manager.rag_search_results.count() > 0
+
+
+def test_chat_with_results_scopes_dialog_to_checked_results(
+    qtbot, monkeypatch
+) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QListWidgetItem
+
+    manager_class = _manager_class(monkeypatch)
+    manager = manager_class.__new__(manager_class)
+    file_tag_manager = sys.modules["file_tagger.file_tag_manager"]
+    file_tag_manager.QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    opened: list[dict[str, object]] = []
+    messages: list[str] = []
+
+    class FakeDialog:
+        def __init__(self, parent, **kwargs):
+            opened.append(kwargs)
+
+        def setAttribute(self, *_args):
+            pass
+
+        def open(self):
+            pass
+
+    monkeypatch.setattr(file_tag_manager, "ContextualSearchDialog", FakeDialog)
+    monkeypatch.setattr(
+        file_tag_manager.QMessageBox,
+        "information",
+        lambda _parent, title, _text: messages.append(title),
+    )
+    results = [{"path": f"C:\\docs\\{name}.md"} for name in ("a", "b", "c")]
+    manager.current_search_results = results
+    manager.result_document_items = {}
+    for result in results:
+        item = QListWidgetItem(result["path"])
+        item.setCheckState(Qt.CheckState.Unchecked)
+        manager.result_document_items[result["path"]] = item
+
+    manager.chat_with_results()
+    assert opened == []
+    assert messages == ["No Documents Selected"]
+
+    manager.result_document_items[results[2]["path"]].setCheckState(Qt.CheckState.Checked)
+    manager.result_document_items[results[0]["path"]].setCheckState(Qt.CheckState.Checked)
+    manager.chat_with_results()
+
+    assert [kwargs["scope_paths"] for kwargs in opened] == [
+        (results[0]["path"], results[2]["path"]),
+    ]
+
+
+def test_content_results_render_one_card_per_file_and_gate_chat_selection(
+    qtbot, monkeypatch, tmp_path
+) -> None:
+    from PySide6.QtCore import Qt
+    from file_tagger.ui.result_cards import RESULT_ROLE
+
+    manager_class = _manager_class(monkeypatch)
+    manager = manager_class.__new__(manager_class)
+    file_tag_manager = sys.modules["file_tagger.file_tag_manager"]
+    file_tag_manager.QMainWindow.__init__(manager)
+    qtbot.addWidget(manager)
+    tab = manager.create_rag_search_tab()
+    qtbot.addWidget(tab)
+    paths = []
+    for name in ("a", "b", "c", "d"):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(name, encoding="utf-8")
+        paths.append(str(path))
+    results = [
+        {"path": path, "score": 0.9, "summary": "s", "snippets": ["x"], "tags": ["t"]}
+        for path in paths
+    ]
+
+    manager._render_content_search_results(results)
+
+    assert manager.rag_search_results.count() == len(paths)
+    first = manager.rag_search_results.item(0)
+    assert first.data(RESULT_ROLE)["path"] == paths[0]
+    assert first.checkState() == Qt.CheckState.Unchecked
+    assert manager.chat_results_btn.isEnabled() is False
+
+    for i in range(3):
+        manager.rag_search_results.item(i).setCheckState(Qt.CheckState.Checked)
+    assert manager.chat_results_btn.isEnabled() is True
+
+    manager.rag_search_results.item(3).setCheckState(Qt.CheckState.Checked)
+    assert manager.chat_results_btn.isEnabled() is False
+    assert manager.selection_label.text() == "4 selected (chat allows up to 3)"
+
+    manager._clear_result_selection()
+    assert manager.chat_results_btn.isEnabled() is False
+    assert manager.clear_selection_btn.isEnabled() is False
 
 
 def test_manager_content_search_runs_runtime_work_on_qthread(
@@ -3071,8 +3593,8 @@ def test_manager_content_search_reports_modern_unavailable(
 
     manager.search_by_content()
 
-    assert warnings
-    assert "unavailable" in warnings[0].lower()
+    assert warnings == []
+    assert "unavailable" in manager.content_search_status.text().lower()
     assert manager.current_search_results == []
 
 

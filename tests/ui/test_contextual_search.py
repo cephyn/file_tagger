@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 import threading
 
+from PySide6.QtWidgets import QLabel
+
 from file_tagger.ui.contextual_search import (
     ContextualSearchDialog,
     ContextualSearchSubmission,
@@ -49,6 +51,116 @@ def test_ready_dialog_accepts_query_without_context_file(qtbot) -> None:
 def test_submission_is_frozen_typed_value() -> None:
     submission = ContextualSearchSubmission(question="Clues")
     assert submission.context_file is None
+
+
+def test_dialog_submission_carries_checked_scope(qtbot) -> None:
+    dialog = ContextualSearchDialog(scope_paths=("C:\\docs\\a.md", "C:\\docs\\b.md"))
+    qtbot.addWidget(dialog)
+    dialog.question.setText("Compare these")
+
+    assert dialog.submission().scope_paths == ("C:\\docs\\a.md", "C:\\docs\\b.md")
+    labels = [label.text() for label in dialog.findChildren(QLabel)]
+    assert any("2 checked file(s)" in text for text in labels)
+
+
+def test_contextual_worker_passes_scope_to_stream(qtbot) -> None:
+    import asyncio
+
+    seen: list[object] = []
+
+    class Service:
+        async def answer_contextual_question_stream_async(
+            self,
+            question,
+            markdown_context,
+            *,
+            conversation_id=None,
+            cancellation_check=None,
+            scope_paths=None,
+        ):
+            del question, markdown_context, conversation_id, cancellation_check
+            seen.append(scope_paths)
+            await asyncio.sleep(0)
+            yield "done"
+
+        def get_session_answer(self, session_id):
+            del session_id
+            return SimpleNamespace(citations=(), evidence=(), text="done")
+
+    submission = ContextualSearchSubmission(
+        question="Compare",
+        scope_paths=("C:\\docs\\a.md",),
+    )
+    worker = ContextualSearchWorker(Service(), submission, session_id="ui:scope")
+    worker.start()
+    assert worker.wait(2000)
+
+    assert seen == [("C:\\docs\\a.md",)]
+
+
+def test_contextual_worker_keeps_scope_when_service_rejects_cancellation(qtbot) -> None:
+    import asyncio
+
+    seen: list[tuple[object, ...]] = []
+
+    class Service:
+        # No cancellation_check parameter, so the first call raises TypeError
+        # and the worker retries without it.
+        async def answer_contextual_question_stream_async(
+            self,
+            question,
+            markdown_context,
+            *,
+            conversation_id=None,
+            scope_paths=None,
+        ):
+            del question, markdown_context, conversation_id
+            seen.append((scope_paths,))
+            await asyncio.sleep(0)
+            yield "done"
+
+        def get_session_answer(self, session_id):
+            del session_id
+            return SimpleNamespace(citations=(), evidence=(), text="done")
+
+    submission = ContextualSearchSubmission(
+        question="Compare",
+        scope_paths=("C:\\docs\\a.md",),
+    )
+    failures: list[object] = []
+    worker = ContextualSearchWorker(Service(), submission, session_id="ui:retry")
+    worker.failure.connect(failures.append)
+    worker.start()
+    assert worker.wait(2000)
+
+    assert failures == []
+    assert seen == [(("C:\\docs\\a.md",),)]
+
+
+def test_contextual_worker_fails_loudly_instead_of_dropping_scope(qtbot) -> None:
+    class LegacyService:
+        async def answer_contextual_question_stream_async(
+            self,
+            question,
+            markdown_context,
+            *,
+            conversation_id=None,
+        ):
+            del question, markdown_context, conversation_id
+            yield "unreachable"
+
+    submission = ContextualSearchSubmission(
+        question="Compare",
+        scope_paths=("C:\\docs\\a.md",),
+    )
+    failures: list[object] = []
+    worker = ContextualSearchWorker(LegacyService(), submission, session_id="ui:legacy")
+    worker.failure.connect(failures.append)
+    worker.start()
+    assert worker.wait(2000)
+    qtbot.waitUntil(lambda: bool(failures))
+
+    assert isinstance(failures[0], TypeError)
 
 
 def test_contextual_worker_streams_answer_and_evidence(qtbot) -> None:
@@ -246,3 +358,54 @@ def test_dialog_close_during_blocked_gateway_stops_worker_and_zeroes_active_use(
 
     assert active_count == 0
     assert not worker.isRunning()
+
+
+def test_dialog_shows_busy_status_until_answer_finishes(qtbot) -> None:
+    import asyncio
+
+    release = threading.Event()
+
+    class Service:
+        async def answer_question_stream_async(self, question, markdown_context, **kwargs):
+            del question, markdown_context, kwargs
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            yield "Done."
+
+        def get_session_answer(self, session_id):
+            del session_id
+            return SimpleNamespace(text="Done.", citations=(), evidence=())
+
+    dialog = ContextualSearchDialog(rag_service=Service())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.question.setText("Find the clue")
+
+    try:
+        dialog.submit()
+
+        assert not dialog.progress_bar.isHidden()
+        assert "Searching" in dialog.status_label.text()
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: dialog._worker is None, timeout=3000)
+
+    assert dialog.progress_bar.isHidden()
+    assert dialog.status_label.text() == ""
+
+
+def test_dialog_status_switches_to_writing_when_first_chunk_arrives(qtbot) -> None:
+    dialog = ContextualSearchDialog(rag_service=SimpleNamespace())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.question.setText("Find the clue")
+    worker = ContextualSearchWorker(SimpleNamespace(), ContextualSearchSubmission("Find the clue"))
+    dialog._worker = worker
+    dialog._worker_generation = 1
+    dialog._set_busy("Searching indexed files and checking relevance…")
+
+    dialog._answer_chunk("The clue ", worker, 1)
+
+    assert "Writing" in dialog.status_label.text()
+    assert dialog.answer_output.toPlainText() == "The clue "

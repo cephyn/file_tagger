@@ -29,17 +29,10 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QDialog,
     QDialogButtonBox,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
-    QApplication,
-    QStyle,
+    QToolButton,
 )
 from PySide6.QtCore import Qt, QStorageInfo
-from PySide6.QtGui import (
-    QColor,
-    QTextDocument,
-)
-from PySide6.QtCore import QSize
+from PySide6.QtGui import QColor
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.exc import NoResultFound
 from .persistence.models import File, FileTag, Tag
@@ -58,6 +51,8 @@ from .ui.directory_scan import DirectoryScanOptionsDialog, DirectoryScanWorker
 from .ui.indexing_status import IndexingStatus
 from .ui.ollama_settings import OllamaSettingsDialog
 from .ui.ai_provider_settings import AIProviderSettingsDialog
+from .ui.ai_readiness_status import AiReadinessLabel, ReadinessBridge
+from .ui.result_cards import RESULT_ROLE, ResultCardDelegate
 from .migration.legacy_chroma import cleanup_legacy_chroma, inspect_legacy_chroma
 from .utils import is_dark_color, get_score_color, open_file, open_containing_folder
 from .infrastructure.app_paths import AppPaths
@@ -219,75 +214,6 @@ class TagEditDialog(QDialog):
         return QColor(self.selected_color)
 
 
-class HTMLDelegate(QStyledItemDelegate):
-    """Custom delegate to render HTML in QListWidgetItems with text wrapping"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.doc = QTextDocument()
-
-    def paint(self, painter, option, index):
-        """Paint the item using HTML rendering"""
-        options = QStyleOptionViewItem(option)
-        self.initStyleOption(options, index)
-
-        if options.widget is None:
-            style = QApplication.style()
-        else:
-            style = options.widget.style()
-            # Get text and check if it has HTML content
-        text = index.data(Qt.DisplayRole)
-        if text and ("<" in text and ">" in text):  # Check for any HTML tags
-            # Save painter state
-            painter.save()
-
-            # Prepare document
-            self.doc.setHtml(text)
-
-            # Calculate available width - use full width minus margins
-            available_width = options.rect.width() - 10  # Subtract margins
-            self.doc.setTextWidth(available_width)
-
-            # Clear text to avoid default rendering
-            options.text = ""
-            style.drawControl(QStyle.CE_ItemViewItem, options, painter)
-
-            # Set up the text position with a small margin
-            textRect = style.subElementRect(QStyle.SE_ItemViewItemText, options)
-            painter.translate(textRect.topLeft())
-
-            # Draw text with HTML formatting
-            self.doc.drawContents(painter)
-
-            # Restore painter
-            painter.restore()
-        else:
-            # Default rendering for non-HTML text
-            style.drawControl(QStyle.CE_ItemViewItem, options, painter)
-
-    def sizeHint(self, option, index):
-        """Calculate the size needed for the HTML content with word wrapping"""
-        options = QStyleOptionViewItem(option)
-        self.initStyleOption(options, index)
-        text = index.data(Qt.DisplayRole)
-        if text and ("<" in text and ">" in text):  # Check for any HTML tags
-            self.doc.setHtml(text)
-
-            # Set text width to the available width in the view
-            available_width = option.rect.width()
-            if available_width <= 0:
-                # If we don't have a valid width yet, use a reasonable default
-                # This happens during initial layout
-                available_width = 500
-
-            self.doc.setTextWidth(available_width)
-
-            # Return a size that accommodates the wrapped text
-            return QSize(available_width, self.doc.size().height())
-
-        return super().sizeHint(option, index)
-
-
 class AboutDialog(QDialog):
     """Dialog showing information about the application."""
 
@@ -421,6 +347,26 @@ class FileTagManager(QMainWindow):
         status_label = getattr(self, "modern_index_status_label", None)
         if status_label is not None:
             status_label.setText(message)
+
+    def _setup_ai_readiness_light(self) -> None:
+        """Show a status-bar light for AI readiness and open settings on click."""
+        light = AiReadinessLabel()
+        self.ai_readiness_light = light
+        self.statusBar().addPermanentWidget(light)
+        light.clicked.connect(self.show_ai_provider_settings)
+
+        runtime = getattr(self, "modern_runtime", None)
+        add_listener = getattr(runtime, "add_readiness_listener", None)
+        if not callable(add_listener):
+            light.set_state_display(
+                "red",
+                "AI: unavailable",
+                "The modern LM Studio runtime is not initialized.",
+            )
+            return
+        self._ai_readiness_bridge = ReadinessBridge(self)
+        self._ai_readiness_bridge.state_changed.connect(light.set_state)
+        add_listener(self._ai_readiness_bridge.publish)
 
     def _handle_cloud_cost_confirmation(self, payload: object) -> None:
         if not isinstance(payload, dict):
@@ -659,6 +605,8 @@ class FileTagManager(QMainWindow):
             self.main_tabs.addTab(tagging_tab, "Tagging Interface")
             self.main_tabs.addTab(search_tab, "Search Interface")
             self.logger.debug("Added tabs to main tabs widget")
+
+            self._setup_ai_readiness_light()
 
             runtime = getattr(self, "modern_runtime", None)
             self.modern_index_status_label = QLabel(
@@ -963,7 +911,8 @@ class FileTagManager(QMainWindow):
 
         # Results section
         results_layout = QVBoxLayout()
-        results_layout.addWidget(QLabel("Search Results:"))
+        self.tag_search_status = QLabel("Select tags and press Search.")
+        results_layout.addWidget(self.tag_search_status)
 
         self.search_results = QListWidget()
         self.search_results.itemDoubleClicked.connect(
@@ -973,10 +922,8 @@ class FileTagManager(QMainWindow):
         self.search_results.customContextMenuRequested.connect(
             self.on_search_result_right_clicked
         )
+        self.search_results.setItemDelegate(ResultCardDelegate(self.search_results))
         results_layout.addWidget(self.search_results)
-
-        # Set custom delegate for HTML rendering
-        self.search_results.setItemDelegate(HTMLDelegate(self.search_results))
 
         layout.addLayout(tag_select_layout)
         layout.addLayout(results_layout)
@@ -995,6 +942,7 @@ class FileTagManager(QMainWindow):
 
         self.query_input = QLineEdit()
         self.query_input.setPlaceholderText("Enter your search query...")
+        self.query_input.returnPressed.connect(self.search_by_content)
         query_layout.addWidget(self.query_input)
 
         self.search_content_btn = QPushButton("Search")
@@ -1009,9 +957,26 @@ class FileTagManager(QMainWindow):
 
         layout.addLayout(query_layout)
 
-        # Tag filter section
-        filter_layout = QVBoxLayout()
-        filter_layout.addWidget(QLabel("Filter by tags:"))
+        # Collapsible tag filter: the header shows a summary, the body is hidden by default
+        filter_header = QHBoxLayout()
+        self.rag_filter_toggle = QToolButton()
+        self.rag_filter_toggle.setText("Tag filter")
+        self.rag_filter_toggle.setCheckable(True)
+        self.rag_filter_toggle.setChecked(False)
+        self.rag_filter_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.rag_filter_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.rag_filter_toggle.toggled.connect(self._toggle_tag_filter)
+        filter_header.addWidget(self.rag_filter_toggle)
+        self.rag_filter_summary = QLabel()
+        filter_header.addWidget(self.rag_filter_summary)
+        filter_header.addStretch(1)
+        layout.addLayout(filter_header)
+
+        self.rag_filter_container = QWidget()
+        filter_layout = QVBoxLayout(self.rag_filter_container)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
 
         filter_controls = QHBoxLayout()
         self.rag_and_radio = QRadioButton("AND")
@@ -1019,18 +984,32 @@ class FileTagManager(QMainWindow):
         self.rag_and_radio.setChecked(True)
         filter_controls.addWidget(self.rag_and_radio)
         filter_controls.addWidget(self.rag_or_radio)
+        filter_controls.addStretch(1)
         filter_layout.addLayout(filter_controls)
 
         self.tag_filter_list = QListWidget()
         self.tag_filter_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         filter_layout.addWidget(self.tag_filter_list)
 
-        layout.addLayout(filter_layout)
+        self.rag_filter_container.setVisible(False)
+        layout.addWidget(self.rag_filter_container)
+
+        self.tag_filter_list.itemSelectionChanged.connect(self._update_filter_summary)
+        self.rag_and_radio.toggled.connect(self._update_filter_summary)
+        self.rag_or_radio.toggled.connect(self._update_filter_summary)
+
+        # Status row: search feedback on the left, reindex on the right
+        status_layout = QHBoxLayout()
+        self.content_search_status = QLabel(
+            "Enter a query to search your indexed files."
+        )
+        status_layout.addWidget(self.content_search_status, 1)
+        reindex_btn = QPushButton("Reindex Files")
+        reindex_btn.clicked.connect(self.reindex_files)
+        status_layout.addWidget(reindex_btn)
+        layout.addLayout(status_layout)
 
         # Results section
-        results_layout = QVBoxLayout()
-        results_layout.addWidget(QLabel("Search Results:"))
-
         self.rag_search_results = QListWidget()
         self.rag_search_results.itemDoubleClicked.connect(
             self.on_search_result_double_clicked
@@ -1039,30 +1018,76 @@ class FileTagManager(QMainWindow):
         self.rag_search_results.customContextMenuRequested.connect(
             self.on_search_result_right_clicked
         )
-        results_layout.addWidget(self.rag_search_results)
+        self.rag_search_results.setItemDelegate(
+            ResultCardDelegate(self.rag_search_results)
+        )
+        layout.addWidget(self.rag_search_results, 1)
 
-        # Set custom delegate for HTML rendering
-        self.rag_search_results.setItemDelegate(HTMLDelegate(self.rag_search_results))
+        # Selection action bar
+        action_layout = QHBoxLayout()
+        self.selection_label = QLabel()
+        action_layout.addWidget(self.selection_label)
+        action_layout.addStretch(1)
 
-        # Add buttons layout
-        buttons_layout = QHBoxLayout()
+        self.clear_selection_btn = QPushButton("Clear")
+        self.clear_selection_btn.setEnabled(False)
+        self.clear_selection_btn.clicked.connect(self._clear_result_selection)
+        action_layout.addWidget(self.clear_selection_btn)
 
-        # Reindex button
-        reindex_btn = QPushButton("Reindex Files")
-        reindex_btn.clicked.connect(self.reindex_files)
-        buttons_layout.addWidget(reindex_btn)
-
-        # Chat with results button
         chat_btn = QPushButton("Chat with Results")
         chat_btn.setEnabled(False)
+        chat_btn.clicked.connect(self.chat_with_results)
         self.chat_results_btn = chat_btn
-        buttons_layout.addWidget(chat_btn)
+        action_layout.addWidget(chat_btn)
+        layout.addLayout(action_layout)
 
-        results_layout.addLayout(buttons_layout)
-
-        layout.addLayout(results_layout)
+        self.rag_search_results.itemChanged.connect(self._update_selection_bar)
+        self._update_filter_summary()
 
         return tab
+
+    def _toggle_tag_filter(self, expanded: bool) -> None:
+        self.rag_filter_container.setVisible(expanded)
+        self.rag_filter_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+
+    def _update_filter_summary(self, *_args: object) -> None:
+        count = len(self.tag_filter_list.selectedItems())
+        if count == 0:
+            text = "No tag filter"
+        else:
+            mode = "AND" if self.rag_and_radio.isChecked() else "OR"
+            plural = "s" if count != 1 else ""
+            text = f"{count} tag{plural}, {mode}"
+        self.rag_filter_summary.setText(text)
+
+    def _set_content_status(self, text: str, *, error: bool = False) -> None:
+        color = "#c62828" if error else "palette(text)"
+        self.content_search_status.setStyleSheet(f"color: {color};")
+        self.content_search_status.setText(text)
+
+    def _checked_result_count(self) -> int:
+        return sum(
+            1
+            for i in range(self.rag_search_results.count())
+            if self.rag_search_results.item(i).checkState() == Qt.CheckState.Checked
+        )
+
+    def _update_selection_bar(self, *_args: object) -> None:
+        checked = self._checked_result_count()
+        if checked > 3:
+            self.selection_label.setText(f"{checked} selected (chat allows up to 3)")
+        elif checked:
+            self.selection_label.setText(f"{checked} selected")
+        else:
+            self.selection_label.setText("")
+        self.chat_results_btn.setEnabled(1 <= checked <= 3)
+        self.clear_selection_btn.setEnabled(checked > 0)
+
+    def _clear_result_selection(self) -> None:
+        for i in range(self.rag_search_results.count()):
+            self.rag_search_results.item(i).setCheckState(Qt.CheckState.Unchecked)
 
     def update_drive_list(self):
         """Update the list of available drives in the combo box."""
@@ -1335,14 +1360,14 @@ class FileTagManager(QMainWindow):
                     item = self.rag_search_results.item(i)
                     if item and item.toolTip() == file_path:
                         self.rag_search_results.takeItem(i)
-                        j = i + 1
-                        while j < self.rag_search_results.count():
-                            next_item = self.rag_search_results.item(j)
-                            if next_item and next_item.text().startswith("    ↪"):
-                                self.rag_search_results.takeItem(j)
-                            else:
-                                break
                         break
+                getattr(self, "result_document_items", {}).pop(file_path, None)
+                self.current_search_results = [
+                    result
+                    for result in getattr(self, "current_search_results", [])
+                    if result.get("path") != file_path
+                ]
+                self._update_selection_bar()
 
     def add_tag(self):
         """Add a new tag."""
@@ -1589,6 +1614,7 @@ class FileTagManager(QMainWindow):
 
         # Display results
         self.search_results.clear()
+        match_count = 0
         for file_obj in self.db_session.query(File).all():
             file_tag_names = {tag.name for tag in self._file_tags(file_obj)}
             matches = (
@@ -1599,7 +1625,16 @@ class FileTagManager(QMainWindow):
             if matches and os.path.exists(file_obj.canonical_path):
                 item = QListWidgetItem(os.path.basename(file_obj.canonical_path))
                 item.setToolTip(file_obj.canonical_path)
+                item.setData(
+                    RESULT_ROLE,
+                    {"path": file_obj.canonical_path, "tags": sorted(file_tag_names)},
+                )
                 self.search_results.addItem(item)
+                match_count += 1
+        if match_count:
+            self.tag_search_status.setText(f"{match_count} file(s) found.")
+        else:
+            self.tag_search_status.setText("No files match these tags.")
 
     def search_by_content(self) -> None:
         """Run modern content search without blocking the UI thread."""
@@ -1635,7 +1670,7 @@ class FileTagManager(QMainWindow):
             query,
             tags=tag_filters,
             use_and=self.rag_and_radio.isChecked(),
-            limit=20,
+            limit=10,
         )
         _ACTIVE_CONTENT_SEARCH_WORKERS.add(worker)
         self._content_search_worker = worker
@@ -1658,7 +1693,8 @@ class FileTagManager(QMainWindow):
         self.rag_search_results.clear()
         self.current_search_results = []
         self.result_document_items = {}
-        self.chat_results_btn.setEnabled(False)
+        self._update_selection_bar()
+        self._set_content_status("Searching...")
         self.search_content_btn.setEnabled(False)
         self.cancel_content_search_btn.setEnabled(True)
         worker.start()
@@ -1711,15 +1747,14 @@ class FileTagManager(QMainWindow):
         self.rag_search_results.clear()
         self.current_search_results = []
         self.result_document_items = {}
-        self.chat_results_btn.setEnabled(False)
+        self._update_selection_bar()
         if isinstance(exc, ModernSearchUnavailable):
-            QMessageBox.warning(
-                self,
-                "Modern content search unavailable",
+            self._set_content_status(
                 f"Modern content search is unavailable: {exc}",
+                error=True,
             )
             return
-        QMessageBox.warning(self, "Error", f"Search failed: {exc}")
+        self._set_content_status(f"Search failed: {exc}", error=True)
 
     def _content_search_cancelled(
         self,
@@ -1730,6 +1765,7 @@ class FileTagManager(QMainWindow):
             worker is self._content_search_worker
             and generation == self._content_search_generation
         ):
+            self._set_content_status("Search cancelled.")
             self.search_content_btn.setEnabled(True)
             self.cancel_content_search_btn.setEnabled(False)
 
@@ -1755,74 +1791,24 @@ class FileTagManager(QMainWindow):
         self.rag_search_results.clear()
         self.current_search_results = results
         self.result_document_items = {}
+        rendered = 0
         for result in results:
-            if not os.path.exists(result["path"]):
+            path = result["path"]
+            if not os.path.exists(path):
                 continue
-            score = result.get("score", 0)
-            base_color = get_score_color(score)
-            file_item = QListWidgetItem(
-                f"{os.path.basename(result['path'])} ({score:.2f})"
-            )
-            file_item.setToolTip(result["path"])
-            file_item.setBackground(base_color)
-            file_item.setFlags(
-                file_item.flags() | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            file_item.setCheckState(Qt.CheckState.Unchecked)
-            self.rag_search_results.addItem(file_item)
-            self.result_document_items[result["path"]] = file_item
-
-            summary = result.get("summary", "")
-            if summary:
-                summary_item = QListWidgetItem(
-                    "<div style='text-align:left; margin-left:4px; "
-                    f"margin-right:4px;'>    📝 {summary}</div>"
-                )
-                summary_item.setToolTip(result["path"])
-                summary_item.setBackground(
-                    QColor(
-                        min(base_color.red() + 15, 255),
-                        min(base_color.green() + 15, 255),
-                        min(base_color.blue() + 15, 255),
-                    )
-                )
-                self.rag_search_results.addItem(summary_item)
-
-            for tag_name in result.get("tags", []):
-                tag_item = QListWidgetItem(f"        ⚑ {tag_name}")
-                tag_item.setToolTip(result["path"])
-                self.rag_search_results.addItem(tag_item)
-
-            for snippet in result.get("snippets", []):
-                snippet_item = QListWidgetItem()
-                snippet_item.setToolTip(result["path"])
-                if (
-                    isinstance(snippet, str)
-                    and snippet.startswith("[")
-                    and "]" in snippet
-                ):
-                    context_end = snippet.find("]")
-                    context = snippet[1:context_end]
-                    text = snippet[context_end + 1 :].strip()
-                    formatted_text = f"    ↪ <i>{context}:</i> {text}"
-                else:
-                    formatted_text = f"    ↪ {snippet}"
-                formatted_text = formatted_text.replace("**", "<b>", 1)
-                while "**" in formatted_text:
-                    formatted_text = formatted_text.replace("**", "</b>", 1)
-                snippet_item.setText(
-                    "<div style='text-align:left; margin-left:4px; "
-                    f"margin-right:4px;'>{formatted_text}</div>"
-                )
-                snippet_item.setBackground(
-                    QColor(
-                        min(base_color.red() + 40, 255),
-                        min(base_color.green() + 40, 255),
-                        min(base_color.blue() + 40, 255),
-                    )
-                )
-                self.rag_search_results.addItem(snippet_item)
-        self.chat_results_btn.setEnabled(bool(self.current_search_results))
+            item = QListWidgetItem(os.path.basename(path))
+            item.setToolTip(path)
+            item.setData(RESULT_ROLE, result)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.rag_search_results.addItem(item)
+            self.result_document_items[path] = item
+            rendered += 1
+        if rendered:
+            self._set_content_status(f"{rendered} result(s). Check up to 3 to chat with them.")
+        else:
+            self._set_content_status("No matching files found.")
+        self._update_selection_bar()
 
     @staticmethod
     def _modern_search_result(result: Any) -> dict[str, Any]:
@@ -1884,49 +1870,26 @@ class FileTagManager(QMainWindow):
             return False
 
     def chat_with_results(self):
-        """Open the chat dialog with selected documents (up to 3)."""
+        """Open the contextual chat limited to the checked search results (max 3)."""
         try:
-            # Get selected documents
-            selected_docs = []
-            checked_count = 0
+            items = getattr(self, "result_document_items", {}) or {}
+            results = getattr(self, "current_search_results", None) or []
+            checked_paths = tuple(
+                str(result["path"])
+                for result in results
+                if (item := items.get(result["path"])) is not None
+                and item.checkState() == Qt.CheckState.Checked
+            )
 
-            # Check if we have document items and search results
-            if hasattr(self, "result_document_items") and hasattr(
-                self, "current_search_results"
-            ):
-                # Count number of checked items and get their corresponding results
-                for file_path, item in self.result_document_items.items():
-                    if item.checkState() == Qt.CheckState.Checked:
-                        checked_count += 1
-                        # Find the matching result in current_search_results
-                        for result in self.current_search_results:
-                            if result["path"] == file_path:
-                                selected_docs.append(result)
-                                break
-
-            # If no documents are specifically selected, use the first 3 from search results
-            if (
-                not selected_docs
-                and hasattr(self, "current_search_results")
-                and self.current_search_results
-            ):
-                # Limit to first 3 documents if none are selected
-                selected_docs = self.current_search_results[
-                    : min(3, len(self.current_search_results))
-                ]
-                message = "No documents selected. Using top search results."
-                QMessageBox.information(self, "Information", message)
-
-            if not selected_docs:
-                QMessageBox.warning(
+            if not checked_paths:
+                QMessageBox.information(
                     self,
-                    "No Results",
-                    "No search results available. Please perform a search first.",
+                    "No Documents Selected",
+                    "Check one to three search results to chat with them.",
                 )
                 return
 
-            # Check if more than 3 documents are selected
-            if checked_count > 3:
+            if len(checked_paths) > 3:
                 QMessageBox.warning(
                     self,
                     "Too Many Documents",
@@ -1934,12 +1897,14 @@ class FileTagManager(QMainWindow):
                 )
                 return
 
-            QMessageBox.information(
+            dialog = ContextualSearchDialog(
                 self,
-                "Local Search Chat Unavailable",
-                "Search-result chat is not available in the current local-first "
-                "workflow. Tag decisions use the installed Ollama System One model.",
+                modern_runtime=getattr(self, "modern_runtime", None),
+                scope_paths=checked_paths,
             )
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._contextual_search_dialog = dialog
+            dialog.open()
 
         except Exception as e:
             QMessageBox.warning(

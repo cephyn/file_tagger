@@ -28,6 +28,15 @@ def test_portable_override_contains_runtime_paths(tmp_path, monkeypatch) -> None
     assert paths.legacy_chroma == Path.cwd().resolve() / ".chroma"
 
 
+def test_source_checkout_writes_logs_to_checkout_logs_folder(monkeypatch) -> None:
+    monkeypatch.delenv("FILE_TAGGER_DATA_DIR", raising=False)
+    checkout_root = Path(__file__).resolve().parents[2]
+
+    paths = AppPaths.discover()
+
+    assert paths.logs_dir == checkout_root / "logs"
+
+
 def test_config_state_uses_discovered_config_directory(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path))
     from file_tagger.config import store_password_hash

@@ -1603,13 +1603,18 @@ class LMStudioGateway:
             )
 
         dimensions = selected.dimensions if role == "embedding" else None
+        capabilities = selected.capabilities
+        if role == "generation":
+            # LM Studio reports chat models as type "llm" without a "completion"
+            # flag; the type check above is the real completion signal.
+            capabilities = tuple(dict.fromkeys(("completion", *capabilities)))
         return ModelProfile(
             role=role,
             model=selected.key,
             digest=_profile_digest(selected, role, dimensions),
             context_length=context_length,
             dimensions=dimensions,
-            capabilities=selected.capabilities,
+            capabilities=capabilities,
         )
 
     @staticmethod

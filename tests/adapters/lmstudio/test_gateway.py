@@ -2956,3 +2956,30 @@ def test_model_profile_uses_exact_catalog_key_and_role() -> None:
 
     with pytest.raises(ModelMissingError):
         asyncio.run(gateway.model_profile("generation", "missing-key"))
+
+
+def test_generation_profile_reports_completion_for_llm_without_completion_flag() -> None:
+    catalog = {
+        "models": [
+            {
+                "key": "gemma-key",
+                "display_name": "Gemma",
+                "type": "llm",
+                "max_context_length": 8_192,
+                "quantization": "Q4_K_M",
+                "capabilities": {"vision": False, "trained_for_tool_use": True},
+                "loaded_instances": [{"id": "gemma-instance"}],
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=catalog)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    profile = asyncio.run(gateway.model_profile("generation", "gemma-key"))
+    assert "completion" in profile.capabilities

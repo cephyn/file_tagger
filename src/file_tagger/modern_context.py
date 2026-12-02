@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import queue
 import threading
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -57,8 +57,18 @@ logger = logging.getLogger("ModernRuntime")
 SessionFactory: TypeAlias = sessionmaker[Session]
 TagData = tuple[str, str | None]
 ReadinessCallback = Callable[[ReadinessReport | None], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessState:
+    status: Literal["checking", "ready", "not_ready", "no_models", "error"]
+    report: ReadinessReport | None
+    reason: str | None
+
+
 _INDEX_RECOVERY_MAX_WAIT_SECONDS = 1.0
 _CONTEXTUAL_RAG_CACHE_LIMIT = 8
+_SEARCH_READINESS_WAIT_SECONDS = 120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +419,7 @@ class ModernRuntime:
         self._indexing_service_generation = 0
         self._provider_generation = 0
         self._lock = threading.Lock()
+        self._readiness_publish_lock = threading.RLock()
         self._provider_retirement: Future[None] | None = None
         self._contextual_rag_lock = threading.Lock()
         self._contextual_rag_condition = threading.Condition(
@@ -432,6 +443,8 @@ class ModernRuntime:
         ] = {}
         self._unavailable_reason = unavailable_reason
         self._readiness_generation = 0
+        self._readiness_listeners: list[Callable[[ReadinessState], None]] = []
+        self._last_readiness_state: ReadinessState | None = None
         self._lmstudio_selections_generation = 0
         self._lmstudio_readiness_reuse_cache = ReadinessReuseCache()
         self._model_overrides = self._load_model_overrides()
@@ -623,21 +636,53 @@ class ModernRuntime:
         with self._lock:
             return dict(self._model_overrides)
 
+    def add_readiness_listener(
+        self,
+        callback: Callable[[ReadinessState], None],
+    ) -> None:
+        # Replay the last published state so a listener added after startup
+        # still reflects the current readiness.
+        with self._readiness_publish_lock:
+            with self._lock:
+                self._readiness_listeners.append(callback)
+                last_state = self._last_readiness_state
+            if last_state is not None:
+                try:
+                    callback(last_state)
+                except Exception:
+                    logger.warning("A readiness state listener failed.", exc_info=True)
+
     def start_readiness(
         self,
         on_complete: ReadinessCallback | None = None,
     ) -> Future[ReadinessReport | None]:
         completion: Future[ReadinessReport | None] = Future()
         if self.session_factory is None:
+            with self._readiness_publish_lock:
+                with self._lock:
+                    # Invalidate any in-flight check so it cannot overwrite this error.
+                    self._readiness_generation += 1
+                    self._readiness_snapshot = None
+                self._notify_readiness_listeners(
+                    ReadinessState(
+                        status="error",
+                        report=None,
+                        reason="Modern readiness requires a database session.",
+                    )
+                )
             completion.set_result(None)
             self._notify_readiness_complete(on_complete, None)
             return completion
-        with self._lock:
-            self._readiness_generation += 1
-            generation = self._readiness_generation
-            provider_generation = self._provider_generation
-            selection_generation = self._lmstudio_selections_generation
-            self._readiness_snapshot = None
+        with self._readiness_publish_lock:
+            with self._lock:
+                self._readiness_generation += 1
+                generation = self._readiness_generation
+                provider_generation = self._provider_generation
+                selection_generation = self._lmstudio_selections_generation
+                self._readiness_snapshot = None
+            self._notify_readiness_listeners(
+                ReadinessState(status="checking", report=None, reason=None)
+            )
         thread = threading.Thread(
             target=self._initialize_readiness,
             args=(
@@ -1059,6 +1104,9 @@ class ModernRuntime:
         report: ReadinessReport | None = None
         gateway: Any | None = None
         close_gateway = True
+        models_selected = True
+        failed = False
+        failure_reason: str | None = None
         with self._lock:
             provider = self._active_provider
             gemini_api_key = self._gemini_api_key
@@ -1118,6 +1166,7 @@ class ModernRuntime:
                             }
                     except Exception:
                         pass
+                models_selected = any(selections.values())
                 required_for_check = RequiredModels.model_validate(selections)
                 report = asyncio.run(
                     self._check_readiness(gateway, required_for_check)
@@ -1251,6 +1300,7 @@ class ModernRuntime:
             )
         except Exception as exc:
             report = None
+            failed = True
             with self._lock:
                 if (
                     generation == self._readiness_generation
@@ -1261,10 +1311,8 @@ class ModernRuntime:
                     self._unavailable_reason = (
                         f"{exc.__class__.__name__}: modern readiness is unavailable."
                     )
-            logger.warning(
-                "Modern local-model readiness is unavailable (%s).",
-                exc.__class__.__name__,
-            )
+            logger.error("Modern local-model readiness is unavailable.", exc_info=True)
+            failure_reason = f"{exc.__class__.__name__}: modern readiness is unavailable."
         finally:
             if close_gateway and gateway is not None:
                 try:
@@ -1273,9 +1321,62 @@ class ModernRuntime:
                         asyncio.run(close())
                 except Exception:
                     logger.debug("Closing the provider readiness client failed.")
+            # Publish the terminal state before resolving the future so a caller
+            # waiting on the result observes the same state as listeners.
+            self._publish_terminal_readiness_state(
+                generation,
+                report,
+                models_selected=models_selected,
+                failed=failed,
+                failure_reason=failure_reason,
+            )
             if not completion.done():
                 completion.set_result(report)
             self._notify_readiness_complete(on_complete, report)
+
+    def _publish_terminal_readiness_state(
+        self,
+        generation: int,
+        report: ReadinessReport | None,
+        *,
+        models_selected: bool,
+        failed: bool,
+        failure_reason: str | None,
+    ) -> None:
+        with self._readiness_publish_lock:
+            with self._lock:
+                if generation != self._readiness_generation:
+                    return
+            if failed:
+                state = ReadinessState(
+                    status="error",
+                    report=None,
+                    reason=failure_reason or "Modern local-model readiness is unavailable.",
+                )
+            elif not models_selected:
+                state = ReadinessState(status="no_models", report=report, reason=None)
+            elif (
+                report is not None
+                and report.ready
+                and not report.blocked_roles
+                and (report.lm_studio is None or report.lm_studio.available)
+            ):
+                state = ReadinessState(status="ready", report=report, reason=None)
+            else:
+                state = ReadinessState(status="not_ready", report=report, reason=None)
+            self._notify_readiness_listeners(state)
+
+    def _notify_readiness_listeners(self, state: ReadinessState) -> None:
+        # Caller must hold _readiness_publish_lock so generation checks and
+        # notifications are ordered together.
+        with self._lock:
+            self._last_readiness_state = state
+            listeners = list(self._readiness_listeners)
+        for listener in listeners:
+            try:
+                listener(state)
+            except Exception:
+                logger.warning("A readiness state listener failed.", exc_info=True)
 
     @staticmethod
     def _notify_readiness_complete(
@@ -1560,6 +1661,23 @@ class ModernRuntime:
             raise ModernIndexingUnavailable(reason)
         return service
 
+    def _search_inputs(self) -> tuple[Any | None, Any | None, ModelProfile | None]:
+        with self._lock:
+            gateway = self._embedding_gateway
+            factory = self.session_factory
+        return gateway, factory, self.embedding_profile
+
+    def _wait_for_readiness_before_search(self) -> None:
+        with self._lock:
+            thread = self._readiness_thread
+        if thread is None or not thread.is_alive():
+            # Without a session factory, start_readiness publishes an error
+            # and runs no check, so there is nothing to wait for.
+            if self.session_factory is None:
+                return
+            self.start_readiness()
+        self.wait_for_readiness(timeout_seconds=_SEARCH_READINESS_WAIT_SECONDS)
+
     def search_content(
         self,
         query: str,
@@ -1573,10 +1691,10 @@ class ModernRuntime:
             return ()
         if cancellation_check is not None and cancellation_check():
             raise asyncio.CancelledError
-        with self._lock:
-            gateway = self._embedding_gateway
-            factory = self.session_factory
-        profile = self.embedding_profile
+        gateway, factory, profile = self._search_inputs()
+        if profile is None or gateway is None or factory is None:
+            self._wait_for_readiness_before_search()
+            gateway, factory, profile = self._search_inputs()
         if profile is None or gateway is None or factory is None:
             raise ModernSearchUnavailable(self.unavailable_reason)
         repository = self._indexing_repository
@@ -1661,6 +1779,7 @@ class ModernRuntime:
                 profile.default_index_version or "",
                 generation_profile.model,
                 generation_profile.digest,
+                self.decision_model or "",
             )
         )
         retired: list[tuple[str, int, RagService, Any]] = []
@@ -1738,9 +1857,12 @@ class ModernRuntime:
             gateway=gateway,
             embedding_gateway=embedding_gateway,
             model=generation_profile.model,
-            model_digest=generation_profile.digest,
+            planner_model=generation_profile.model,
+            model_digest=profile.digest,
             index_version=profile.default_index_version,
             embedding_profile=profile,
+            decision_gateway=self.decision_gateway,
+            decision_model=self.decision_model,
         )
 
         with self._contextual_rag_condition:
@@ -1921,6 +2043,7 @@ class ModernRuntime:
         *,
         conversation_id: str | None = None,
         cancellation_check: Callable[[], bool] | None = None,
+        scope_paths: Sequence[str] | None = None,
     ) -> AsyncIterator[str]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("A nonempty search question is required.")
@@ -1966,6 +2089,7 @@ class ModernRuntime:
                 markdown_context,
                 conversation_id=checked_id,
                 cancellation_check=cancellation_check,
+                scope_paths=scope_paths,
             ):
                 yield fragment
         finally:

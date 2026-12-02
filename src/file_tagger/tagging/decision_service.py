@@ -370,7 +370,14 @@ def _parse_noul(answer: Any) -> tuple[TagOutcome, float]:
     return "reject", 1.0 - probability
 
 
-def _parse_score(answer: Any) -> tuple[TagOutcome, float]:
+@dataclass(frozen=True)
+class ScoreAnswer:
+    score: float
+    maximum: float
+    confidence: float
+
+
+def parse_score_answer(answer: Any) -> ScoreAnswer:
     legend = _required_field(answer, "legend", "score answer")
     probabilities = _required_field(answer, "probabilities", "score answer")
     if not isinstance(legend, Mapping) or len(legend) < 2:
@@ -409,7 +416,16 @@ def _parse_score(answer: Any) -> tuple[TagOutcome, float]:
             "System One score does not match the weighted probability score "
             f"within tolerance {DISTRIBUTION_TOLERANCE:g}."
         )
-    normalized = score / maximum
+    confidence = _probability(
+        _required_field(answer, "confidence", "score answer"),
+        "score confidence",
+    )
+    return ScoreAnswer(score=score, maximum=maximum, confidence=confidence)
+
+
+def _parse_score(answer: Any) -> tuple[TagOutcome, float]:
+    parsed = parse_score_answer(answer)
+    normalized = parsed.score / parsed.maximum
     decision: TagOutcome
     if normalized < 1.0 / 3.0:
         decision = "reject"
@@ -417,11 +433,7 @@ def _parse_score(answer: Any) -> tuple[TagOutcome, float]:
         decision = "review"
     else:
         decision = "accept"
-    confidence = _probability(
-        _required_field(answer, "confidence", "score answer"),
-        "score confidence",
-    )
-    return decision, confidence
+    return decision, parsed.confidence
 
 
 def _required_field(value: Any, field: str, context: str) -> Any:
