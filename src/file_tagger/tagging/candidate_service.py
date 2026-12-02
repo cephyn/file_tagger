@@ -336,10 +336,10 @@ async def recommend_tags_async(
                 digest=decision_model_digest,
             )
 
-        available_for_generation = (
-            min(DEFAULT_GENERATION_CANDIDATE_QUOTA, max_candidates)
-            if len(bounded_existing) < max_candidates
-            else 0
+        remaining_candidate_slots = max(0, max_candidates - len(bounded_existing))
+        available_for_generation = min(
+            DEFAULT_GENERATION_CANDIDATE_QUOTA,
+            remaining_candidate_slots,
         )
         generated: tuple[str, ...] = ()
         if available_for_generation > 0:
@@ -841,6 +841,8 @@ async def _generate_candidates(
     existing: Sequence[str],
     catalog: Sequence[str] = (),
 ) -> tuple[str, ...]:
+    if limit < 1:
+        return ()
     schema = CandidateEnvelope.model_json_schema()
     catalog_names: list[str] = []
     catalog_seen: set[str] = set()
@@ -854,6 +856,11 @@ async def _generate_candidates(
         catalog_seen.add(key)
         catalog_names.append(normalized)
     catalog_text = ", ".join(catalog_names) if catalog_names else "none"
+    semantic_seen: set[str] = set()
+    for value in existing:
+        normalized = _display_tag(value)
+        if normalized is not None:
+            semantic_seen.add(_tag_key(normalized))
     try:
         raw = await gateway.chat(
             model,
@@ -901,7 +908,7 @@ async def _generate_candidates(
             catalog=catalog,
         )
         merged: list[str] = []
-        seen: set[str] = set()
+        seen = set(semantic_seen)
         for candidate in (*left, *right):
             normalized = _display_tag(candidate)
             if normalized is None:
@@ -919,7 +926,7 @@ async def _generate_candidates(
     except (TypeError, ValueError) as exc:
         raise ValueError("Tag candidate generation returned invalid structured data.") from exc
     generated: list[str] = []
-    seen: set[str] = set()
+    seen = set(semantic_seen)
     for candidate in envelope.candidates:
         normalized = _display_tag(candidate)
         if normalized is None:

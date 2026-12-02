@@ -66,7 +66,7 @@ _TRUNCATION_MARKER = "\n[truncated]"
 _STRUCTURED_TEXT_SUBTYPES = frozenset(
     {"calendar", "html", "rtf", "sgml", "xml"}
 )
-TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v1"
+TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v2"
 FIRST_USE_READINESS_WAIT_SECONDS = 2.0
 
 
