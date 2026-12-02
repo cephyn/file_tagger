@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from file_tagger.infrastructure.app_paths import AppPaths
@@ -40,9 +41,22 @@ def test_main_log_path_uses_discovered_logs_directory(tmp_path, monkeypatch) -> 
     monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path))
     from file_tagger.main import setup_logging
 
+    root_logger = logging.getLogger()
+    original_handlers = tuple(root_logger.handlers)
     log_file = setup_logging()
 
-    assert log_file.parent == tmp_path / "logs"
+    try:
+        assert log_file.parent == tmp_path / "logs"
+        logger = logging.getLogger("file_tagger.test.persistent_error")
+        logger.error("persistent diagnostic marker")
+        for handler in root_logger.handlers:
+            handler.flush()
+        assert "persistent diagnostic marker" in log_file.read_text(encoding="utf-8")
+    finally:
+        for handler in tuple(root_logger.handlers):
+            if handler not in original_handlers:
+                root_logger.removeHandler(handler)
+                handler.close()
 
 
 def test_init_db_requires_explicit_database_path() -> None:

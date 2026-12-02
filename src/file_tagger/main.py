@@ -2,6 +2,7 @@ import sys
 import logging
 import traceback
 from datetime import datetime
+from pathlib import Path
 from PySide6.QtWidgets import QApplication
 from sqlalchemy import text
 from .infrastructure.app_paths import AppPaths
@@ -13,12 +14,30 @@ def setup_logging():
     
     log_file = log_dir / f'file_tagger_{datetime.now().strftime("%Y%m%d")}.log'
     
-    # Configure logging
-    logging.basicConfig(
-        filename=log_file,
-        level=logging.ERROR,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    root_logger = logging.getLogger()
+    formatter = logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
+    expected_log_path = log_file.resolve()
+    if not any(
+        isinstance(handler, logging.FileHandler)
+        and Path(handler.baseFilename).resolve() == expected_log_path
+        for handler in root_logger.handlers
+    ):
+        file_handler = logging.FileHandler(log_file)
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(logging.ERROR)
+        root_logger.addHandler(file_handler)
+    if not any(
+        type(handler) is logging.StreamHandler
+        for handler in root_logger.handlers
+    ):
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        stream_handler.setLevel(logging.ERROR)
+        root_logger.addHandler(stream_handler)
+    if root_logger.level > logging.ERROR:
+        root_logger.setLevel(logging.ERROR)
     
     # Also log uncaught exceptions
     def handle_exception(exc_type, exc_value, exc_traceback):

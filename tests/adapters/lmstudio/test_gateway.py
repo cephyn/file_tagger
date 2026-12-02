@@ -993,6 +993,41 @@ def test_native_catalog_normalizes_object_fields() -> None:
     assert "vision" in models[0].capabilities
 
 
+def test_native_catalog_recognizes_decision_model_reported_as_llm() -> None:
+    payload = {
+        "models": [
+            {
+                "type": "llm",
+                "key": "perplexity-ai/pplx-decider-flash-v1.2",
+                "display_name": "pplx-decider-flash-v1.2",
+                "capabilities": ["completion", "vision"],
+                "loaded_instances": [],
+                "max_context_length": 262144,
+            },
+            {
+                "type": "llm",
+                "key": "acme/decision-router",
+                "display_name": "Decision Router",
+                "capabilities": ["completion"],
+                "loaded_instances": [],
+                "max_context_length": 32768,
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=payload)
+
+    gateway = LMStudioGateway(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    models = asyncio.run(gateway.list_models())
+
+    assert [model.type for model in models] == ["decision", "decision"]
+
+
 @pytest.mark.parametrize(
     "base_url",
     [
@@ -1601,7 +1636,10 @@ def test_operation_lifecycle_loads_executes_and_unloads_each_role(
                 },
             )
         if request.url.path == "/api/v1/models/load":
-            assert __import__("json").loads(request.content) == {"model": model_key}
+            expected_load_payload = {"model": model_key}
+            if model_type == "decision":
+                expected_load_payload["eval_batch_size"] = 8192
+            assert __import__("json").loads(request.content) == expected_load_payload
             return httpx.Response(
                 200,
                 json={"status": "loaded", "instance_id": f"{model_key}-instance"},

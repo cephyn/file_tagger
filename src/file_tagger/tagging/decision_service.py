@@ -2,13 +2,14 @@ import asyncio
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import logging
 import math
 from typing import Any, Literal, Protocol, TypeVar
 
 from ..adapters.gemini.gateway import GEMINI_DECISION_MODEL
 from ..adapters.lmstudio.gateway import LMStudioGateway
 from ..domain.contracts import DomainRecord, TagDecision
-from ..domain.errors import GeminiUnavailableError
+from ..domain.errors import GeminiUnavailableError, LMStudioTimeoutError
 
 
 DEFAULT_DECISION_MODEL = "decision-key"
@@ -20,6 +21,7 @@ DISTRIBUTION_TOLERANCE = 1e-6
 T = TypeVar("T")
 TagOutcome = Literal["accept", "reject", "review"]
 CHOICE_OUTCOMES = frozenset({"accept", "reject", "review"})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -105,13 +107,15 @@ async def decide_tags_async(
         if lmstudio_batch:
             role_batch = getattr(selected_gateway, "role_batch")
             async with role_batch(model.strip()):
-                response = await selected_gateway.system_one(
+                response = await _request_system_one_with_timeout_split(
+                    selected_gateway,
                     model.strip(),
                     state=document_state,
                     questions=questions,
                 )
         else:
-            response = await selected_gateway.system_one(
+            response = await _request_system_one_with_timeout_split(
+                selected_gateway,
                 model.strip(),
                 state=document_state,
                 questions=questions,
@@ -123,6 +127,63 @@ async def decide_tags_async(
     return TagDecisionResult(
         decisions=_parse_decisions(response, question_candidates)
     )
+
+
+async def _request_system_one_with_timeout_split(
+    gateway: DecisionGateway,
+    model: str,
+    *,
+    state: Any,
+    questions: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    try:
+        return await gateway.system_one(
+            model,
+            state=state,
+            questions=questions,
+        )
+    except LMStudioTimeoutError:
+        if getattr(gateway, "provider", None) != "lmstudio" or len(questions) <= 1:
+            raise
+
+    midpoint = len(questions) // 2
+    items = tuple(questions.items())
+    left_questions = dict(items[:midpoint])
+    right_questions = dict(items[midpoint:])
+    logger.warning(
+        "LM Studio decision timeout; splitting batch from %s into %s and %s "
+        "questions",
+        len(questions),
+        len(left_questions),
+        len(right_questions),
+    )
+    left = await _request_system_one_with_timeout_split(
+        gateway,
+        model,
+        state=state,
+        questions=left_questions,
+    )
+    right = await _request_system_one_with_timeout_split(
+        gateway,
+        model,
+        state=state,
+        questions=right_questions,
+    )
+    return {
+        **_system_one_answers(left),
+        **_system_one_answers(right),
+    }
+
+
+def _system_one_answers(response: Any) -> dict[str, Any]:
+    answers = (
+        response.get("answers", response)
+        if isinstance(response, Mapping)
+        else _required_field(response, "answers", "System One response")
+    )
+    if not isinstance(answers, Mapping):
+        raise ValueError("System One answers must be a mapping.")
+    return dict(answers)
 
 
 def _validate_request(

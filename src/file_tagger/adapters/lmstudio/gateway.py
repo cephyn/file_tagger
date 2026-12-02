@@ -5,7 +5,9 @@ import base64
 import hashlib
 import inspect
 import json
+import logging
 import math
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -34,6 +36,98 @@ from .urls import DEFAULT_LM_STUDIO_BASE_URL, validate_lmstudio_base_url
 ModelRole = Literal["embedding", "decision", "generation"]
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
 DEFAULT_LM_STUDIO_IDLE_TIMEOUT_SECONDS = 30.0
+DEFAULT_DECISION_EVAL_BATCH_SIZE = 8192
+_SAFE_HTTP_DIAGNOSTIC_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+_DECISION_MODEL_NAME_PATTERN = re.compile(
+    r"(?:^|[/_.\s-])(decision|decider)(?:$|[/_.\s-])",
+    re.IGNORECASE,
+)
+logger = logging.getLogger(__name__)
+
+
+def _safe_http_diagnostic_token(value: Any) -> str:
+    if not isinstance(value, str):
+        return "unknown"
+    normalized = value.strip()
+    if not _SAFE_HTTP_DIAGNOSTIC_PATTERN.fullmatch(normalized):
+        return "redacted"
+    return normalized
+
+
+def _normalize_lmstudio_model_type(model: dict[str, Any]) -> None:
+    if model.get("type") != "llm":
+        return
+
+    capabilities = model.get("capabilities")
+    if isinstance(capabilities, (list, tuple, set, frozenset)):
+        capability_names = {
+            str(capability).strip().casefold().replace("_", "-")
+            for capability in capabilities
+            if isinstance(capability, str)
+        }
+        if capability_names.intersection({"decision", "decider", "systemone"}):
+            model["type"] = "decision"
+            return
+
+    identifiers = (
+        model.get("key"),
+        model.get("id"),
+        model.get("display_name"),
+        model.get("name"),
+    )
+    if any(
+        isinstance(identifier, str)
+        and _DECISION_MODEL_NAME_PATTERN.search(identifier)
+        for identifier in identifiers
+    ):
+        model["type"] = "decision"
+
+
+def _log_decision_http_failure(
+    response: httpx.Response,
+    status_code: int,
+    *,
+    question_count: int,
+    elapsed_ms: int,
+) -> None:
+    request_id = _safe_http_diagnostic_token(
+        response.headers.get("x-request-id")
+    )
+    error: Any = None
+    try:
+        payload = response.json()
+        if isinstance(payload, Mapping):
+            error = payload.get("error")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        pass
+    error_type = (
+        _safe_http_diagnostic_token(error.get("type"))
+        if isinstance(error, Mapping)
+        else "unknown"
+    )
+    error_code = (
+        _safe_http_diagnostic_token(error.get("code"))
+        if isinstance(error, Mapping)
+        else "unknown"
+    )
+    error_param = (
+        _safe_http_diagnostic_token(error.get("param"))
+        if isinstance(error, Mapping)
+        else "unknown"
+    )
+    logger.error(
+        "LM Studio decision HTTP failure: status=%s request_id=%s "
+        "error_type=%s error_code=%s error_param=%s body_bytes=%s "
+        "question_count=%s elapsed_ms=%s",
+        status_code,
+        request_id,
+        error_type,
+        error_code,
+        error_param,
+        len(response.content),
+        question_count,
+        elapsed_ms,
+    )
 
 
 class _ModelLeaseState:
@@ -798,6 +892,7 @@ class LMStudioGateway:
             "questions": dict(questions),
         }
         async with self.model_lease(model):
+            started_at = time.monotonic()
             try:
                 response = await self._client.post(
                     self._url("/v1/systemone"),
@@ -820,6 +915,13 @@ class LMStudioGateway:
                 ) from exc
 
             status_code = getattr(response, "status_code", 200)
+            if status_code is not None and not 200 <= status_code < 300:
+                _log_decision_http_failure(
+                    response,
+                    status_code,
+                    question_count=len(questions),
+                    elapsed_ms=int((time.monotonic() - started_at) * 1000),
+                )
             if status_code in (401, 403):
                 raise LMStudioAuthenticationError(
                     "LM Studio decision authentication failed."
@@ -828,9 +930,15 @@ class LMStudioGateway:
                 raise ModelMissingError(
                     f"LM Studio decision model is not installed: {model}."
                 )
+            if status_code in (408, 504):
+                raise LMStudioTimeoutError(
+                    "LM Studio decision request timed out "
+                    f"with HTTP {status_code}."
+                )
             if status_code is not None and not 200 <= status_code < 300:
                 raise LMStudioUnavailableError(
-                    "LM Studio decision request failed."
+                    "LM Studio decision request failed with "
+                    f"HTTP {status_code}."
                 )
 
             try:
@@ -916,6 +1024,7 @@ class LMStudioGateway:
                     for item in capabilities
                     if isinstance(item, str)
                 )
+            _normalize_lmstudio_model_type(normalized_raw)
             try:
                 models.append(LMStudioModel.model_validate(normalized_raw))
             except Exception:
@@ -927,12 +1036,19 @@ class LMStudioGateway:
         model: str,
         *,
         context_length: int | None = None,
+        eval_batch_size: int | None = None,
         flash_attention: bool | None = None,
     ) -> dict[str, Any]:
         self._validate_model(model)
         payload: dict[str, Any] = {"model": model.strip()}
         if context_length is not None:
             payload["context_length"] = context_length
+        if eval_batch_size is not None:
+            if isinstance(eval_batch_size, bool) or eval_batch_size <= 0:
+                raise LMStudioUnavailableError(
+                    "LM Studio evaluation batch size must be positive."
+                )
+            payload["eval_batch_size"] = eval_batch_size
         if flash_attention is not None:
             payload["flash_attention"] = flash_attention
 
@@ -1017,6 +1133,7 @@ class LMStudioGateway:
         model: str,
         *,
         context_length: int | None = None,
+        eval_batch_size: int | None = None,
         flash_attention: bool | None = None,
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
@@ -1093,9 +1210,16 @@ class LMStudioGateway:
 
             leased_model = selected
             if not selected.loaded_instance_ids:
+                if selected.type == "decision" and eval_batch_size is None:
+                    eval_batch_size = min(
+                        DEFAULT_DECISION_EVAL_BATCH_SIZE,
+                        selected.max_context_length
+                        or DEFAULT_DECISION_EVAL_BATCH_SIZE,
+                    )
                 payload = await self.load_model(
                     requested_model,
                     context_length=context_length,
+                    eval_batch_size=eval_batch_size,
                     flash_attention=flash_attention,
                 )
                 instance_id = payload.get("instance_id")
@@ -1170,6 +1294,7 @@ class LMStudioGateway:
         model: str,
         *,
         context_length: int | None = None,
+        eval_batch_size: int | None = None,
         flash_attention: bool | None = None,
     ) -> AsyncIterator[LMStudioModel]:
         self._validate_model(model)
@@ -1238,9 +1363,16 @@ class LMStudioGateway:
                 yield selected
                 return
 
+            if selected.type == "decision" and eval_batch_size is None:
+                eval_batch_size = min(
+                    DEFAULT_DECISION_EVAL_BATCH_SIZE,
+                    selected.max_context_length
+                    or DEFAULT_DECISION_EVAL_BATCH_SIZE,
+                )
             payload = await self.load_model(
                 requested_model,
                 context_length=context_length,
+                eval_batch_size=eval_batch_size,
                 flash_attention=flash_attention,
             )
             instance_id = payload.get("instance_id")

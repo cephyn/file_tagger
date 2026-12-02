@@ -207,6 +207,58 @@ def test_saved_models_missing_from_catalog_remain_selected_for_all_roles(qtbot) 
         assert selector.findText(f"{model} (load required)") >= 0
 
 
+def test_reclassified_saved_model_is_not_reinserted_in_old_role(qtbot) -> None:
+    config = Config()
+    config.lmstudio_models = {
+        "generation": "perplexity-ai/pplx-decider-flash-v1.2",
+        "decision": "perplexity-ai/pplx-decider-flash-v1.2",
+        "embedding": "embedding-key",
+    }
+    report = lmstudio_report().model_copy(
+        update={
+            "available_models": (
+                LocalModelChoice(
+                    role="generation",
+                    model="gemma-key",
+                    display_name="Gemma",
+                    loaded=True,
+                ),
+                LocalModelChoice(
+                    role="decision",
+                    model="perplexity-ai/pplx-decider-flash-v1.2",
+                    display_name="pplx-decider-flash-v1.2",
+                    loaded=False,
+                ),
+                LocalModelChoice(
+                    role="embedding",
+                    model="embedding-key",
+                    display_name="Embedding",
+                    loaded=True,
+                ),
+            ),
+        }
+    )
+    dialog = AIProviderSettingsDialog(report, config=config)
+    qtbot.addWidget(dialog)
+
+    generation_items = {
+        dialog.model_selectors["generation"].itemText(index)
+        for index in range(dialog.model_selectors["generation"].count())
+    }
+    decision_items = {
+        dialog.model_selectors["decision"].itemText(index)
+        for index in range(dialog.model_selectors["decision"].count())
+    }
+    assert not any(
+        item.startswith("perplexity-ai/pplx-decider-flash-v1.2")
+        for item in generation_items
+    )
+    assert (
+        "perplexity-ai/pplx-decider-flash-v1.2 (load required)"
+        in decision_items
+    )
+
+
 def test_missing_decision_catalog_disables_only_decision(qtbot) -> None:
     report = lmstudio_report().model_copy(
         update={

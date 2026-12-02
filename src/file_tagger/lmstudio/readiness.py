@@ -239,14 +239,26 @@ class LMStudioReadinessService:
                     None,
                 )
                 if selected_catalog is None:
-                    blocked_model_roles.add(role)
-                    missing_roles.add(role)
-                    missing_models.append(saved)
-                    instructions.append(
-                        f"Select an available LM Studio {role} model in Settings; "
-                        f"the saved model {saved} is not installed."
+                    saved_role = next(
+                        (
+                            candidate_role
+                            for candidate_role, candidate_models in choices.items()
+                            if candidate_role != role
+                            and any(item.key == saved for item in candidate_models)
+                        ),
+                        None,
                     )
-                    continue
+                    if saved_role is not None:
+                        selected_catalog = role_choices[0]
+                    else:
+                        blocked_model_roles.add(role)
+                        missing_roles.add(role)
+                        missing_models.append(saved)
+                        instructions.append(
+                            f"Select an available LM Studio {role} model in Settings; "
+                            f"the saved model {saved} is not installed."
+                        )
+                        continue
             else:
                 selected_catalog = role_choices[0]
 

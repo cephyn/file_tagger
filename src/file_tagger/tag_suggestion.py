@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor
 from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 from hashlib import sha256
+import logging
 import mimetypes
 import os
 import random
@@ -68,6 +69,7 @@ _STRUCTURED_TEXT_SUBTYPES = frozenset(
 )
 TAG_SUGGESTION_EXTRACTION_VERSION = "tag-suggestion-state-v2"
 FIRST_USE_READINESS_WAIT_SECONDS = 2.0
+logger = logging.getLogger(__name__)
 
 
 def _existing_tag_names(db_session: Any) -> tuple[str, ...]:
@@ -1777,6 +1779,11 @@ class TagSuggestionDialog(QDialog):
             else:
                 self._update_progress("Cost confirmation cancelled", 0)
         except Exception as e:
+            logger.exception(
+                "Tag analysis failed for file=%s force_refresh=%s",
+                self.file_path,
+                force_refresh,
+            )
             self._update_progress("Error", 0)
             QMessageBox.warning(self, "Error", f"Failed to analyze file: {str(e)}")
             

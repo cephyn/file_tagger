@@ -333,6 +333,10 @@ class AIProviderSettingsDialog(QDialog):
         for choice in report.available_models:
             if choice.role in choices:
                 choices[choice.role].append(choice)
+        catalog_role_by_model = {
+            choice.model: choice.role
+            for choice in report.available_models
+        }
 
         if self._config is not None:
             get_models = getattr(self._config, "get_lmstudio_models", None)
@@ -352,6 +356,11 @@ class AIProviderSettingsDialog(QDialog):
                             for choice in choices[role]
                         ):
                             saved_models_by_role[role] = saved
+                            continue
+                        if (
+                            catalog_role_by_model.get(saved) is not None
+                            and catalog_role_by_model[saved] != role
+                        ):
                             continue
                         choices[role].insert(
                             0,
@@ -630,9 +639,22 @@ class AIProviderSettingsDialog(QDialog):
             role_choices = choices_by_role[role]
             role_choices.sort(key=lambda choice: choice.model)
             saved = draft.get(role)
+            catalog_role = next(
+                (
+                    candidate_role
+                    for candidate_role, candidates in choices_by_role.items()
+                    if any(
+                        isinstance(saved, str)
+                        and candidate.model == saved
+                        for candidate in candidates
+                    )
+                ),
+                None,
+            )
             if (
                 isinstance(saved, str)
                 and saved
+                and catalog_role is None
                 and not any(choice.model == saved for choice in role_choices)
             ):
                 choice = LocalModelChoice(
@@ -1301,15 +1323,29 @@ class AIProviderSettingsDialog(QDialog):
         )
         resolved_by_role: dict[str, str] = {}
         draft_models = self._lmstudio_draft_models or {}
+        catalog_role_by_model = {
+            choice.model: choice.role
+            for role_choices in choices.values()
+            for choice in role_choices
+        }
         for role in ("generation", "decision", "embedding"):
-            resolved = draft_models.get(role)
-            if not isinstance(resolved, str) or not resolved.strip():
-                resolved = saved_models_by_role.get(role)
-            if not isinstance(resolved, str) or not resolved.strip():
-                resolved = report_selected_by_role.get(role)
-            if not isinstance(resolved, str) or not resolved.strip():
+            resolved = None
+            candidates = (
+                draft_models.get(role),
+                saved_models_by_role.get(role),
+                report_selected_by_role.get(role),
+            )
+            for candidate in candidates:
+                if not isinstance(candidate, str) or not candidate.strip():
+                    continue
+                candidate = candidate.strip()
+                candidate_role = catalog_role_by_model.get(candidate)
+                if candidate_role is not None and candidate_role != role:
+                    continue
+                resolved = candidate
+                break
+            if resolved is None:
                 continue
-            resolved = resolved.strip()
             resolved_by_role[role] = resolved
             if not any(choice.model == resolved for choice in choices[role]):
                 choices[role].insert(

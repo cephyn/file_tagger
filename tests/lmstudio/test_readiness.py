@@ -209,6 +209,38 @@ def test_missing_saved_selection_is_not_replaced_by_a_catalog_choice() -> None:
     assert any("missing-llm" in instruction for instruction in report.instructions)
 
 
+def test_saved_model_reclassified_to_another_role_uses_compatible_fallback() -> None:
+    catalog = (
+        next(item for item in CATALOG if item.key == "llm-a"),
+        next(item for item in CATALOG if item.key == "embedding-a"),
+        LMStudioModel(
+            key="perplexity-ai/pplx-decider-flash-v1.2",
+            display_name="pplx-decider-flash-v1.2",
+            type="decision",
+            max_context_length=262144,
+            capabilities=("systemone",),
+            loaded_instances=[],
+        ),
+    )
+    report = asyncio.run(
+        LMStudioReadinessService(FakeGateway(catalog=catalog)).check(
+            {
+                "generation": "perplexity-ai/pplx-decider-flash-v1.2",
+                "decision": None,
+                "embedding": "embedding-a",
+            }
+        )
+    )
+
+    assert report.ready is True
+    assert report.selected_models is not None
+    assert report.selected_models.as_mapping() == {
+        "generation": "llm-a",
+        "decision": "perplexity-ai/pplx-decider-flash-v1.2",
+        "embedding": "embedding-a",
+    }
+
+
 def test_no_saved_selection_uses_first_sorted_compatible_model() -> None:
     gateway = FakeGateway()
     report = asyncio.run(

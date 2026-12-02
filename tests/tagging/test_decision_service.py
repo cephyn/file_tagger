@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,7 +10,12 @@ import pytest
 
 from file_tagger.adapters.lmstudio.gateway import LMStudioGateway
 from file_tagger.domain.contracts import TagDecision
-from file_tagger.domain.errors import GeminiUnavailableError, ModelIncompatibleError
+from file_tagger.domain.errors import (
+    GeminiUnavailableError,
+    LMStudioTimeoutError,
+    LMStudioUnavailableError,
+    ModelIncompatibleError,
+)
 from file_tagger.tagging.cache import CachedTagRecommendations
 from file_tagger.tagging.decision_service import decide_tags, decide_tags_async
 
@@ -124,6 +130,52 @@ def test_tag_decision_uses_one_installed_model_request() -> None:
     assert len(gateway.calls) == 1
     assert gateway.calls[0]["model"] == "nimble:9b"
     assert len(gateway.calls[0]["questions"]) == 3
+
+
+def test_lmstudio_timeout_splits_decision_questions_and_preserves_order() -> None:
+    class TimeoutBatchGateway:
+        provider = "lmstudio"
+
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+            self.successful_batch_sizes: list[int] = []
+
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            del model, state
+            self.batch_sizes.append(len(questions))
+            if len(questions) > 2:
+                raise LMStudioTimeoutError("LM Studio decision request timed out.")
+            self.successful_batch_sizes.append(len(questions))
+            return {
+                name: choice("accept", 0.9)
+                for name in questions
+            }
+
+    gateway = TimeoutBatchGateway()
+
+    result = asyncio.run(
+        decide_tags_async(
+            "encounter table",
+            ["dungeon", "rpg", "ruin", "adventure", "invoice"],
+            gateway=gateway,
+        )
+    )
+
+    assert [item.tag for item in result.decisions] == [
+        "dungeon",
+        "rpg",
+        "ruin",
+        "adventure",
+        "invoice",
+    ]
+    assert gateway.batch_sizes[0] == 5
+    assert max(gateway.successful_batch_sizes) <= 2
 
 
 def test_decision_service_accepts_native_lmstudio_answers_mapping() -> None:
@@ -664,6 +716,68 @@ def test_tag_suggestion_dialog_splits_typed_existing_and_new_decisions(
     assert dialog.new_list.itemWidget(dialog.new_list.item(0)).tag_name == "flooded ruin"
     dialog.analyze_file(force_refresh=True)
     assert calls == [False, True]
+
+
+def test_tag_suggestion_dialog_logs_analysis_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    qtbot: Any,
+) -> None:
+    from file_tagger import tag_suggestion
+
+    source = tmp_path / "broken.txt"
+    source.write_text("document state", encoding="utf-8")
+
+    def recommend(
+        self: Any,
+        file_path: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> CachedTagRecommendations:
+        del self, file_path, args, kwargs
+        raise LMStudioUnavailableError(
+            "LM Studio decision request failed with HTTP 500."
+        )
+
+    monkeypatch.setattr(
+        tag_suggestion.TagSuggester,
+        "recommend_tags_for_file",
+        recommend,
+    )
+    monkeypatch.setattr(tag_suggestion.QMessageBox, "warning", lambda *args: None)
+
+    records: list[logging.LogRecord] = []
+
+    class RecordingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = RecordingHandler()
+    tag_logger = logging.getLogger("file_tagger.tag_suggestion")
+    original_level = tag_logger.level
+    original_disabled = tag_logger.disabled
+    tag_logger.disabled = False
+    tag_logger.setLevel(logging.ERROR)
+    tag_logger.addHandler(handler)
+    try:
+        dialog = tag_suggestion.TagSuggestionDialog(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            str(source),
+        )
+        qtbot.addWidget(dialog)
+    finally:
+        tag_logger.removeHandler(handler)
+        tag_logger.setLevel(original_level)
+        tag_logger.disabled = original_disabled
+
+    record = next(
+        record
+        for record in records
+        if "Tag analysis failed" in record.getMessage()
+    )
+    assert record.exc_info is not None
+    assert str(source) in record.getMessage()
 
 
 def test_production_legacy_cache_persists_typed_recommendations() -> None:
