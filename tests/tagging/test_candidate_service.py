@@ -618,7 +618,7 @@ def test_recommendations_prefer_existing_tags_and_require_low_confidence_review(
 
 
 def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
-    search = FakeSearch([])
+    search = FakeSearch(["SHADOWDARK"])
     gateway = FakeGateway(["shadowdark", "new tag"])
     cache = InMemoryTagRecommendationCache()
 
@@ -3066,7 +3066,7 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     class CachedLookup:
         def lookup(self, *args: Any, **kwargs: Any) -> CachedTagRecommendations:
             del args
-            assert kwargs["candidate_set_digest"] is None
+            assert kwargs["candidate_set_digest"] == _candidate_set_digest(())
             return cached
 
     class CountingEmbeddingGateway:
@@ -3402,7 +3402,7 @@ def test_runtime_lmstudio_embedding_wrapper_closes_after_last_concurrent_role_ba
     assert gateway.closed
 
 
-def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
+def test_lmstudio_embedding_role_batch_runs_before_cache_hit() -> None:
     class LMStudioEmbeddingGateway:
         provider = "lmstudio"
 
@@ -3448,7 +3448,7 @@ def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
         candidate_model_digest="candidate-digest",
         decision_model_digest="decision-digest",
         embedding_model_digest="sha256:embedding",
-        candidate_set_digest="catalog-digest",
+        candidate_set_digest=_candidate_set_digest(()),
         max_candidates=24,
         confirmation_threshold=0.7,
         decisions=(
@@ -3482,9 +3482,9 @@ def test_lmstudio_embedding_role_batch_is_skipped_for_cache_hit() -> None:
     )
 
     assert result.decisions == cached.decisions
-    assert search.calls == []
-    assert embedding_gateway.batch_calls == 0
-    assert embedding_gateway.embed_calls == 0
+    assert len(search.calls) == 1
+    assert embedding_gateway.batch_calls == 1
+    assert embedding_gateway.embed_calls == 2
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
 
@@ -3964,7 +3964,7 @@ def test_lmstudio_generation_role_batch_is_skipped_for_cache_hit() -> None:
         extraction_version="tag-v1",
         candidate_model_digest="candidate-digest",
         decision_model_digest="decision-digest",
-        candidate_set_digest="candidate-set-digest",
+        candidate_set_digest=_candidate_set_digest(()),
         max_candidates=24,
         confirmation_threshold=0.7,
         decisions=(
