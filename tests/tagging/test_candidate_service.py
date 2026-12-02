@@ -2983,7 +2983,7 @@ def test_production_tag_suggester_uses_query_aware_fts_without_embedding_profile
     assert sum(item.is_new for item in result.decisions) == 12
 
 
-def test_gemini_tag_analysis_requires_confirmation_before_embedding_or_chat() -> None:
+def test_gemini_tag_analysis_requires_confirmation_after_embedding_before_chat() -> None:
     class CountingEmbeddingGateway:
         provider = "gemini"
 
@@ -3039,7 +3039,7 @@ def test_gemini_tag_analysis_requires_confirmation_before_embedding_or_chat() ->
         )
 
     assert exc_info.value.estimate.provider == "gemini"
-    assert embedding_gateway.embed_calls == 0
+    assert embedding_gateway.embed_calls == 1
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
 
@@ -3064,8 +3064,12 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     )
 
     class CachedLookup:
+        def __init__(self) -> None:
+            self.lookup_calls = 0
+
         def lookup(self, *args: Any, **kwargs: Any) -> CachedTagRecommendations:
             del args
+            self.lookup_calls += 1
             assert kwargs["candidate_set_digest"] == _candidate_set_digest(())
             return cached
 
@@ -3097,6 +3101,7 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     candidate_gateway = FakeGateway(["unused"])
     candidate_gateway.provider = "gemini"
     embedding_gateway = CountingEmbeddingGateway()
+    cache = CachedLookup()
     profile = ModelProfile(
         role="embedding",
         model="gemini-embedding-2",
@@ -3113,7 +3118,7 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
             search=FakeSearch([]),
             candidate_model="gemini-4-hydrogen",
             decision_model="gemini-decision-1",
-            cache=CachedLookup(),
+            cache=cache,
             gateway=candidate_gateway,
             decision_gateway=candidate_gateway,
             embedding_gateway=embedding_gateway,
@@ -3123,7 +3128,8 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     )
 
     assert result.decisions == cached.decisions
-    assert embedding_gateway.embed_calls == 0
+    assert cache.lookup_calls == 1
+    assert embedding_gateway.embed_calls == 1
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
 

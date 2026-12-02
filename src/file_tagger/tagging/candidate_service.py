@@ -260,8 +260,7 @@ async def recommend_tags_async(
         )
         resolved_query_embedding = query_embedding
         if (
-            lmstudio_embedding_batch
-            and resolved_query_embedding is None
+            resolved_query_embedding is None
             and embedding_profile is not None
         ):
             resolved_query_embedding = await _embed_document_query(
@@ -322,57 +321,6 @@ async def recommend_tags_async(
                 provider="gemini",
             )
             raise CloudCostConfirmationRequiredError(estimate)
-
-        if (
-            not lmstudio_embedding_batch
-            and resolved_query_embedding is None
-            and embedding_profile is not None
-        ):
-            resolved_query_embedding = await _embed_document_query(
-                selected_embedding_gateway,
-                document_state,
-                embedding_profile,
-                lmstudio_role_batch=False,
-            )
-            existing = _semantic_existing_tags(
-                search,
-                document_state,
-                limit=semantic_limit,
-                query_embedding=resolved_query_embedding,
-                embedding_model_digest=embedding_model_digest,
-                embedding_index_version=embedding_index_version,
-                embedding_profile=embedding_profile,
-            )
-            bounded_existing = existing[:existing_limit]
-            candidate_set_digest = _candidate_set_digest(
-                (*bounded_existing, *existing_tags)
-            )
-            existing_spelling = _existing_tag_spelling(
-                (*existing_tags, *bounded_existing)
-            )
-            if cache is not None and not force_refresh:
-                cached = cache.lookup(
-                    file_hash,
-                    file_id=file_id,
-                    file_path=file_path,
-                    document_state_digest=document_state_digest,
-                    extraction_version=extraction_version,
-                    candidate_model_digest=resolved_candidate_digest,
-                    decision_model_digest=resolved_decision_digest,
-                    candidate_set_digest=candidate_set_digest,
-                    embedding_model_digest=embedding_profile.digest,
-                    max_candidates=max_candidates,
-                    confirmation_threshold=confirmation_threshold,
-                )
-                if cached is not None:
-                    refreshed = _refresh_cached_spelling(
-                        cached,
-                        bounded_existing,
-                        existing_spelling,
-                    )
-                    if refreshed != cached:
-                        cache.store(refreshed)
-                    return refreshed
         reserved_generation_limit = max_candidates - existing_limit
         generation_limit = (
             min(DEFAULT_GENERATION_CANDIDATE_QUOTA, reserved_generation_limit)
