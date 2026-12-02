@@ -753,6 +753,33 @@ def test_cache_does_not_cross_target_file_boundaries_with_duplicate_content() ->
     assert len(gateway.decision_calls) == 2
 
 
+def test_existing_tag_catalog_change_invalidates_cache() -> None:
+    search = FakeSearch([])
+    gateway = FakeGateway(["invoice"])
+    cache = InMemoryTagRecommendationCache()
+    kwargs = {
+        "file_hash": "catalog-cache",
+        "extraction_version": "docling-v1",
+        "search": search,
+        "gateway": gateway,
+        "cache": cache,
+    }
+
+    recommend_tags(
+        "a fantasy adventure",
+        existing_tags=("Adventure",),
+        **kwargs,
+    )
+    recommend_tags(
+        "a fantasy adventure",
+        existing_tags=("Shadowdark",),
+        **kwargs,
+    )
+
+    assert len(gateway.chat_calls) == 2
+    assert len(gateway.decision_calls) == 2
+
+
 def test_candidate_digest_preserves_bounded_order_and_refreshes_exact_spelling() -> None:
     search = FakeSearch(["Research", "invoice", "ignored"])
     gateway = FakeGateway([])
@@ -777,10 +804,10 @@ def test_candidate_digest_preserves_bounded_order_and_refreshes_exact_spelling()
     assert [item.tag for item in first.decisions] == ["Research", "invoice"]
     assert [item.tag for item in same_catalog.decisions] == ["research", "INVOICE"]
     assert same_catalog.candidate_set_digest == first.candidate_set_digest
-    assert reordered_catalog.candidate_set_digest != first.candidate_set_digest
+    assert reordered_catalog.candidate_set_digest == first.candidate_set_digest
     assert len(search.calls) == 3
     assert len(gateway.chat_calls) == 0
-    assert len(gateway.decision_calls) == 2
+    assert len(gateway.decision_calls) == 1
 
 
 def test_exact_extraction_and_model_identities_are_part_of_cache_key() -> None:

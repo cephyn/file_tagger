@@ -255,6 +255,7 @@ async def recommend_tags_async(
                 if isinstance(existing_tag, str) and existing_tag.strip()
             )
         )
+        candidate_set_digest = _candidate_set_digest(early_existing)
         if gemini_tag_analysis and cache is not None and not force_refresh:
             cached = cache.lookup(
                 file_hash,
@@ -269,7 +270,7 @@ async def recommend_tags_async(
                     if embedding_profile is not None
                     else None
                 ),
-                candidate_set_digest=None,
+                candidate_set_digest=candidate_set_digest,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
             )
@@ -317,7 +318,7 @@ async def recommend_tags_async(
                     if embedding_profile is not None
                     else None
                 ),
-                candidate_set_digest=None,
+                candidate_set_digest=candidate_set_digest,
                 max_candidates=max_candidates,
                 confirmation_threshold=confirmation_threshold,
             )
@@ -358,7 +359,6 @@ async def recommend_tags_async(
             if reserved_generation_limit
             else max_candidates
         )
-        candidate_set_digest = _candidate_set_digest(bounded_existing)
         if not lmstudio_generation_role_batch:
             resolved_candidate_digest = await _model_digest(
                 selected_gateway,
@@ -854,7 +854,13 @@ def _semantic_existing_tags(
 
 
 def _candidate_set_digest(tags: Sequence[str]) -> str:
-    normalized = [_tag_key(tag) for tag in tags]
+    normalized = sorted(
+        {
+            _tag_key(tag)
+            for tag in tags
+            if isinstance(tag, str) and _tag_key(tag)
+        }
+    )
     canonical = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
