@@ -271,9 +271,7 @@ async def recommend_tags_async(
             )
             preflight_limit = min(max_candidates, semantic_limit)
             bounded_preflight_existing = preflight_existing[:preflight_limit]
-            preflight_candidate_set_digest = _candidate_set_digest(
-                (*bounded_preflight_existing, *existing_tags)
-            )
+            preflight_candidate_set_digest = _candidate_set_digest(existing_tags)
             preflight_existing_spelling = _existing_tag_spelling(
                 (*existing_tags, *bounded_preflight_existing)
             )
@@ -334,9 +332,7 @@ async def recommend_tags_async(
         )
         existing_limit = min(max_candidates, semantic_limit)
         bounded_existing = existing[:existing_limit]
-        candidate_set_digest = _candidate_set_digest(
-            (*bounded_existing, *existing_tags)
-        )
+        candidate_set_digest = _candidate_set_digest(existing_tags)
         existing_spelling = _existing_tag_spelling(
             (*existing_tags, *bounded_existing)
         )

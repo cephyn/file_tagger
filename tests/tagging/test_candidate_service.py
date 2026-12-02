@@ -536,7 +536,38 @@ def test_candidate_chat_splits_context_rejections() -> None:
     assert len(result) <= 4
     assert len(set(result)) == len(result)
     assert sum(candidate == "shared" for candidate in result) == 1
-    assert "existing" in result
+    assert "existing" not in result
+
+
+def test_candidate_chat_filters_semantic_duplicates_but_keeps_catalog_matches() -> None:
+    class CatalogAwareGateway:
+        async def chat(
+            self,
+            model: str,
+            *,
+            messages: Sequence[Mapping[str, Any]],
+            schema: Mapping[str, Any] | None = None,
+            keep_alive: float | str | None = "5m",
+        ) -> str:
+            del model, messages, schema, keep_alive
+            return json.dumps(
+                {"candidates": ["SHADOWDARK", "Adventure", "new tag"]}
+            )
+
+    result = asyncio.run(
+        _generate_candidates(
+            CatalogAwareGateway(),
+            document_state="A fantasy adventure.",
+            model="inkling-2-mini",
+            limit=4,
+            existing=("SHADOWDARK",),
+            catalog=("Adventure",),
+        )
+    )
+
+    assert "SHADOWDARK" not in result
+    assert "Adventure" in result
+    assert "new tag" in result
 
 
 def test_candidate_chat_rejects_unsplittable_text() -> None:
@@ -653,6 +684,42 @@ def test_generation_quota_caps_at_twelve_with_large_candidate_envelope(
     )
 
     assert captured_limits == [12]
+
+
+def test_generation_quota_accounts_for_bounded_semantic_existing_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import file_tagger.tagging.candidate_service as candidate_service
+
+    captured_limits: list[int] = []
+
+    async def capture_generate_candidates(
+        gateway: Any,
+        **kwargs: Any,
+    ) -> tuple[str, ...]:
+        captured_limits.append(kwargs["limit"])
+        return ()
+
+    monkeypatch.setattr(
+        candidate_service,
+        "_generate_candidates",
+        capture_generate_candidates,
+    )
+
+    gateway = FakeGateway([])
+    recommend_tags(
+        "A document with semantic existing tags.",
+        file_hash="bounded-existing-quota",
+        extraction_version="docling-v1",
+        search=FakeSearch(["existing-a", "existing-b"]),
+        gateway=gateway,
+        candidate_model="inkling-2-mini",
+        decision_model="nimble:9b",
+        max_candidates=4,
+        semantic_limit=12,
+    )
+
+    assert captured_limits == [2]
 
 
 def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
@@ -932,6 +999,12 @@ def test_exact_extraction_and_model_identities_are_part_of_cache_key() -> None:
         )
         is None
     )
+
+
+def test_tag_suggestion_cache_identity_version_is_v2() -> None:
+    from file_tagger.tag_suggestion import TAG_SUGGESTION_EXTRACTION_VERSION
+
+    assert TAG_SUGGESTION_EXTRACTION_VERSION == "tag-suggestion-state-v2"
 
 
 def test_database_cache_round_trips_typed_recommendations(tmp_path: Path) -> None:
@@ -3170,6 +3243,98 @@ def test_gemini_cached_tag_result_does_not_require_a_new_cloud_preflight() -> No
     assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
+
+
+def test_gemini_catalog_digest_matches_preflight_and_post_embedding_paths() -> None:
+    class VaryingSearch:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def search(
+            self,
+            query: str,
+            query_embedding: Sequence[float] | None = None,
+            **kwargs: Any,
+        ) -> tuple[SimpleNamespace, ...]:
+            del query, kwargs
+            self.calls.append(query_embedding)
+            if query_embedding is None:
+                return (SimpleNamespace(tags=("preflight semantic",)),)
+            return (SimpleNamespace(tags=("post embedding semantic",)),)
+
+    class RecordingCache:
+        def __init__(self) -> None:
+            self.digests: list[str] = []
+
+        def lookup(self, *args: Any, **kwargs: Any) -> None:
+            del args
+            digest = kwargs["candidate_set_digest"]
+            self.digests.append(digest)
+            return None
+
+        def store(self, cached: CachedTagRecommendations) -> None:
+            del cached
+
+    class CountingEmbeddingGateway:
+        provider = "gemini"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role="embedding",
+                model=model,
+                digest="embedding-digest",
+                context_length=2_048,
+                dimensions=768,
+            )
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, kwargs
+            self.embed_calls += 1
+            return (tuple(0.0 for _ in range(768)),)
+
+    search = VaryingSearch()
+    cache = RecordingCache()
+    candidate_gateway = FakeGateway(["new candidate"])
+    candidate_gateway.provider = "gemini"
+    embedding_gateway = CountingEmbeddingGateway()
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="sha256:gemini",
+        context_length=2_048,
+        dimensions=768,
+    )
+    existing_tags = ("Catalog One", "Catalog Two")
+    catalog_digest = _candidate_set_digest(existing_tags)
+
+    asyncio.run(
+        recommend_tags_async(
+            "document state",
+            file_hash="catalog-digest-paths",
+            extraction_version="tag-v1",
+            search=search,
+            candidate_model="gemini-4-hydrogen",
+            decision_model="gemini-decision-1",
+            cache=cache,
+            gateway=candidate_gateway,
+            decision_gateway=candidate_gateway,
+            embedding_gateway=embedding_gateway,
+            embedding_profile=profile,
+            existing_tags=existing_tags,
+            cost_confirmed=True,
+        )
+    )
+
+    assert cache.digests == [catalog_digest, catalog_digest]
+    assert embedding_gateway.embed_calls == 1
 
 
 def test_lmstudio_embedding_role_batch_covers_readiness_and_document_embedding() -> None:
