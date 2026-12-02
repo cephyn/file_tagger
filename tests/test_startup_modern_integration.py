@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 import logging
@@ -28,6 +29,8 @@ from file_tagger.modern_context import (
     ModernRuntime,
     ReadinessSnapshot,
     _FreshGeminiEmbeddingGateway,
+    _FreshGeminiGateway,
+    _FreshLMStudioGateway,
     initialize_modern_runtime,
 )
 from file_tagger.persistence.models import File, FileTag, Tag
@@ -346,16 +349,19 @@ def test_provider_switch_closes_each_retired_gateway_before_readiness(
 
     completion = Future()
     readiness_events: list[str] = []
+    readiness_started = Event()
 
     def start_readiness(on_complete=None):
         del on_complete
         readiness_events.append("started")
         assert snapshot_seen_during_close == [True, True]
+        readiness_started.set()
         return completion
 
     runtime.start_readiness = start_readiness
     runtime.apply_provider("gemini")
 
+    assert readiness_started.wait(2)
     assert close_events == ["shared", "other"]
     assert readiness_events == ["started"]
     assert runtime.readiness_snapshot is None
@@ -388,7 +394,7 @@ def test_model_change_closes_gateways_before_readiness_transition(
             selection_generation=runtime._lmstudio_selections_generation,
         )
 
-    runtime.apply_model_selections(
+    retirement = runtime.apply_model_selections(
         {
             "generation": "generation-b",
             "decision": "decision-b",
@@ -396,9 +402,198 @@ def test_model_change_closes_gateways_before_readiness_transition(
         }
     )
 
+    retirement.result(timeout=2)
     assert close_events == ["closed"]
     assert runtime.readiness_snapshot is None
     assert runtime.required_models is not None
+
+
+@pytest.mark.parametrize("operation", ("provider", "models"))
+def test_provider_changes_return_before_gateway_retirement_finishes(
+    tmp_path,
+    operation: str,
+) -> None:
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    config = ProviderConfig(paths, provider="lmstudio")
+    runtime = ModernRuntime(paths, None, config=config, password="password")
+    close_started = Event()
+    release_close = Event()
+    call_returned = Event()
+    readiness_started = Event()
+    returned: list[Future[Any]] = []
+
+    class BlockingGateway:
+        async def close(self) -> None:
+            close_started.set()
+            assert await asyncio.to_thread(release_close.wait, 5)
+
+    gateway = BlockingGateway()
+    runtime._candidate_gateway = gateway
+    runtime._decision_gateway = gateway
+    runtime._generation_gateway = gateway
+    runtime._embedding_gateway = gateway
+    readiness = Future()
+    readiness.set_result(None)
+
+    def start_readiness(on_complete=None):
+        del on_complete
+        readiness_started.set()
+        return readiness
+
+    runtime.start_readiness = start_readiness
+
+    def apply_change() -> None:
+        if operation == "provider":
+            returned.append(runtime.apply_provider("gemini"))
+        else:
+            returned.append(
+                runtime.apply_model_selections(
+                    {
+                        "generation": "generation-b",
+                        "decision": "decision-b",
+                        "embedding": "embedding-b",
+                    }
+                )
+            )
+        call_returned.set()
+
+    caller = threading.Thread(target=apply_change)
+    caller.start()
+    assert close_started.wait(2)
+    try:
+        assert call_returned.wait(0.2)
+        assert not readiness_started.is_set()
+    finally:
+        release_close.set()
+        caller.join(5)
+
+    assert returned
+    if operation == "provider":
+        assert readiness_started.wait(2)
+        assert returned[0].result(timeout=2) is None
+    else:
+        assert not readiness_started.is_set()
+        assert returned[0].result(timeout=2) is None
+
+
+def test_provider_save_waits_for_prior_model_retirement_before_readiness(
+    tmp_path,
+) -> None:
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    close_started = Event()
+    release_close = Event()
+    readiness_started = Event()
+
+    class BlockingGateway:
+        async def close(self) -> None:
+            close_started.set()
+            assert await asyncio.to_thread(release_close.wait, 5)
+
+    gateway = BlockingGateway()
+    runtime._candidate_gateway = gateway
+    runtime._decision_gateway = gateway
+    runtime._generation_gateway = gateway
+    runtime._embedding_gateway = gateway
+    readiness = Future()
+    readiness.set_result(None)
+
+    def start_readiness(on_complete=None):
+        del on_complete
+        readiness_started.set()
+        return readiness
+
+    runtime.start_readiness = start_readiness
+    model_retirement = runtime.apply_model_selections(
+        {
+            "generation": "generation-b",
+            "decision": "decision-b",
+            "embedding": "embedding-b",
+        }
+    )
+    assert close_started.wait(2)
+
+    provider_readiness = runtime.apply_provider("lmstudio")
+    try:
+        assert not readiness_started.is_set()
+    finally:
+        release_close.set()
+
+    assert model_retirement.result(timeout=2) is None
+    assert readiness_started.wait(2)
+    assert provider_readiness.result(timeout=2) is None
+
+
+def test_provider_readiness_waits_for_active_contextual_session_retirement(
+    tmp_path,
+) -> None:
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+    readiness_started = Event()
+    session_id = "active-provider-session"
+    close_calls: list[str] = []
+
+    class FakeRag:
+        def close_session(self, closed_session_id: str) -> None:
+            close_calls.append(closed_session_id)
+
+    class FakeSession:
+        def close(self) -> None:
+            close_calls.append("session")
+
+    with runtime._contextual_rag_condition:
+        runtime._contextual_rag_services[session_id] = (
+            "old-provider",
+            FakeRag(),
+            FakeSession(),
+        )
+        runtime._contextual_rag_active[session_id] = 1
+
+    readiness = Future()
+    readiness.set_result(None)
+
+    def start_readiness(on_complete=None):
+        del on_complete
+        readiness_started.set()
+        return readiness
+
+    runtime.start_readiness = start_readiness
+    provider_readiness = runtime.apply_provider("gemini")
+
+    assert not readiness_started.wait(0.2)
+    with runtime._contextual_rag_condition:
+        runtime._contextual_rag_active[session_id] = 0
+        runtime._contextual_rag_condition.notify_all()
+
+    assert readiness_started.wait(2)
+    assert provider_readiness.result(timeout=2) is None
+    assert close_calls == [session_id, "session"]
+
+
+def test_model_retirement_reports_gateway_close_failure(tmp_path) -> None:
+    paths = _paths(tmp_path, pytest.MonkeyPatch())
+    runtime = ModernRuntime(paths, None, password="password")
+
+    class FailingGateway:
+        async def close(self) -> None:
+            raise RuntimeError("unload failed")
+
+    gateway = FailingGateway()
+    runtime._candidate_gateway = gateway
+    runtime._decision_gateway = gateway
+    runtime._generation_gateway = gateway
+    runtime._embedding_gateway = gateway
+
+    retirement = runtime.apply_model_selections(
+        {
+            "generation": "generation-b",
+            "decision": "decision-b",
+            "embedding": "embedding-b",
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="retired provider gateway"):
+        retirement.result(timeout=2)
 
 
 def test_modern_runtime_snapshot_property_returns_none_for_mismatched_generations(
@@ -900,6 +1095,210 @@ def test_fresh_gemini_embedding_gateway_creates_and_closes_one_gateway(
     assert gateway.closed is True
 
 
+def test_modern_runtime_reuses_gemini_tagging_across_event_loops(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="gemini", api_key="stored-key")
+    created: list[Any] = []
+
+    class LoopBoundGeminiGateway:
+        def __init__(self, api_key) -> None:
+            assert api_key == "stored-key"
+            self.bound_loop: asyncio.AbstractEventLoop | None = None
+            self.closed = False
+            created.append(self)
+
+        def _bind_loop(self) -> None:
+            loop = asyncio.get_running_loop()
+            if self.bound_loop is not None and (
+                self.bound_loop is not loop or self.bound_loop.is_closed()
+            ):
+                raise RuntimeError("Event loop is closed")
+            self.bound_loop = loop
+
+        async def readiness(self, required_models):
+            return OllamaReadiness(
+                available=True,
+                version=None,
+                base_url="https://generativelanguage.googleapis.com",
+            )
+
+        async def model_profile(self, role, model):
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"sha256:gemini-{role}",
+                context_length=128,
+                dimensions=768 if role == "embedding" else None,
+                capabilities=(role,),
+            )
+
+        async def chat(self, model, *, messages, schema=None):
+            del model, messages, schema
+            self._bind_loop()
+            return "candidate"
+
+        async def system_one(self, model, *, state, questions):
+            del model, state, questions
+            self._bind_loop()
+            return {"q": {"choice": "accept"}}
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        "file_tagger.modern_context.GeminiGateway",
+        LoopBoundGeminiGateway,
+    )
+    runtime = initialize_modern_runtime(
+        paths,
+        config,
+        "password",
+        start_readiness=False,
+    )
+    runtime.start_readiness().result(timeout=5)
+
+    for _ in range(2):
+        assert (
+            asyncio.run(
+                runtime.candidate_gateway.chat(
+                    "gemini-4-hydrogen",
+                    messages=({"role": "user", "content": "tag this"},),
+                )
+            )
+            == "candidate"
+        )
+        assert asyncio.run(
+            runtime.decision_gateway.system_one(
+                "gemini-decision-1",
+                state="document",
+                questions={"q": {}},
+            )
+        ) == {"q": {"choice": "accept"}}
+
+    assert all(gateway.closed for gateway in created)
+
+
+def test_modern_runtime_reuses_lmstudio_tagging_across_event_loops(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(
+        paths,
+        provider="lmstudio",
+        lmstudio_base_url="http://localhost:1235/v1",
+        lmstudio_api_token="stored-token",
+    )
+
+    class LoopBoundLMStudioGateway:
+        def __init__(self, base_url, api_token=None) -> None:
+            assert base_url == "http://localhost:1235/v1"
+            assert api_token == "stored-token"
+            self.bound_loop: asyncio.AbstractEventLoop | None = None
+
+        def _bind_loop(self) -> None:
+            loop = asyncio.get_running_loop()
+            if self.bound_loop is not None and (
+                self.bound_loop is not loop or self.bound_loop.is_closed()
+            ):
+                raise RuntimeError("Event loop is closed")
+            self.bound_loop = loop
+
+        @asynccontextmanager
+        async def role_batch(self, model):
+            self._bind_loop()
+            yield SimpleNamespace(key=model)
+
+        async def model_profile(self, role, model):
+            self._bind_loop()
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"sha256:{role}",
+                context_length=32_768,
+                capabilities=(role,),
+            )
+
+        async def chat(self, model, *, messages, schema=None):
+            del model, messages, schema
+            self._bind_loop()
+            return "candidate"
+
+        async def system_one(self, model, *, state, questions):
+            del model, state, questions
+            self._bind_loop()
+            return {"q": {"choice": "accept"}}
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "file_tagger.modern_context.LMStudioGateway",
+        LoopBoundLMStudioGateway,
+    )
+    runtime = initialize_modern_runtime(
+        paths,
+        config,
+        "password",
+        start_readiness=False,
+    )
+    decision = ModelProfile(
+        role="decision",
+        model="decision-a",
+        digest="sha256:decision-a",
+        context_length=32_768,
+        capabilities=("systemone",),
+    )
+    generation = ModelProfile(
+        role="generation",
+        model="generation-a",
+        digest="sha256:generation-a",
+        context_length=32_768,
+        capabilities=("completion",),
+    )
+    report = ReadinessReport(
+        ready=False,
+        provider="lmstudio",
+        blocked_roles=("indexing", "search"),
+        blocked_model_roles=("embedding",),
+        profiles=(decision, generation),
+        selected_models=RequiredModels(
+            embedding="embedding-a",
+            decision=decision.model,
+            generation=generation.model,
+        ),
+    )
+
+    async def check_readiness(gateway, required):
+        del gateway, required
+        return report
+
+    monkeypatch.setattr(runtime, "_check_readiness", check_readiness)
+    runtime.start_readiness().result(timeout=5)
+
+    async def invoke_once() -> None:
+        async with runtime.candidate_gateway.role_batch(generation.model):
+            assert (
+                await runtime.candidate_gateway.chat(
+                    generation.model,
+                    messages=({"role": "user", "content": "tag this"},),
+                )
+                == "candidate"
+            )
+        async with runtime.decision_gateway.role_batch(decision.model):
+            assert await runtime.decision_gateway.system_one(
+                decision.model,
+                state="document",
+                questions={"q": {}},
+            ) == {"q": {"choice": "accept"}}
+
+    asyncio.run(invoke_once())
+    asyncio.run(invoke_once())
+
+
 def test_modern_runtime_routes_ready_gemini_role_gateways(
     tmp_path, monkeypatch
 ) -> None:
@@ -947,9 +1346,9 @@ def test_modern_runtime_routes_ready_gemini_role_gateways(
     assert report.provider == "gemini"
     assert report.ready is True
     assert runtime.active_provider == "gemini"
-    assert isinstance(runtime.candidate_gateway, FakeGeminiGateway)
-    assert isinstance(runtime.decision_gateway, FakeGeminiGateway)
-    assert isinstance(runtime.generation_gateway, FakeGeminiGateway)
+    assert isinstance(runtime.candidate_gateway, _FreshGeminiGateway)
+    assert isinstance(runtime.decision_gateway, _FreshGeminiGateway)
+    assert isinstance(runtime.generation_gateway, _FreshGeminiGateway)
     assert isinstance(runtime.embedding_gateway, _FreshGeminiEmbeddingGateway)
     assert runtime._indexing_service is not None
     assert (
@@ -1019,9 +1418,9 @@ def test_modern_runtime_routes_tagging_gateways_when_embedding_is_blocked(
     completion = runtime.start_readiness()
     assert completion.result(timeout=5) is report
 
-    assert isinstance(runtime.generation_gateway, FakeLMStudioGateway)
-    assert isinstance(runtime.candidate_gateway, FakeLMStudioGateway)
-    assert isinstance(runtime.decision_gateway, FakeLMStudioGateway)
+    assert isinstance(runtime.generation_gateway, _FreshLMStudioGateway)
+    assert isinstance(runtime.candidate_gateway, _FreshLMStudioGateway)
+    assert isinstance(runtime.decision_gateway, _FreshLMStudioGateway)
     assert runtime.embedding_gateway is None
     assert runtime._indexing_service is None
 

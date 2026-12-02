@@ -246,9 +246,13 @@ class LoginScreen(QWidget):
         # Hide password section and show progress
         self.password_input.setEnabled(False)
         self.login_button.setEnabled(False)
+        self.login_button.setText("Logging in...")
         self.forgot_password_button.setEnabled(False)
         self.error_label.setVisible(False)
         self.progress_frame.setVisible(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Initializing...")
         
         # Create and start the initialization worker
         self.worker = InitializationWorker(password)
@@ -343,8 +347,14 @@ class LoginScreen(QWidget):
     def cleanup_worker(self):
         """Clean up the worker thread safely."""
         if self.worker:
-            self.worker.progress_signal.disconnect()
-            self.worker.finished_signal.disconnect()
+            try:
+                self.worker.progress_signal.disconnect()
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+            try:
+                self.worker.finished_signal.disconnect()
+            except (AttributeError, RuntimeError, TypeError):
+                pass
             
             if self.worker.isRunning():
                 self.worker.wait()
@@ -362,7 +372,12 @@ class LoginScreen(QWidget):
         self.error_label.setVisible(True)
         self.password_input.setEnabled(True)
         self.login_button.setEnabled(True)
+        self.login_button.setText("Retry")
         self.forgot_password_button.setEnabled(True)
+        self.progress_frame.setVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Initializing...")
         self.password_input.selectAll()
         self.password_input.setFocus()
     

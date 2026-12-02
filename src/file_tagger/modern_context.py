@@ -118,8 +118,8 @@ class _FreshOllamaEmbeddingGateway:
             await gateway.close()
 
 
-class _FreshLMStudioEmbeddingGateway:
-    """Bind LM Studio embedding gateways to role-batch lifetimes."""
+class _FreshLMStudioGateway:
+    """Bind LM Studio gateways to one role batch or async invocation."""
 
     provider = "lmstudio"
 
@@ -127,17 +127,9 @@ class _FreshLMStudioEmbeddingGateway:
         self,
         base_url: str = DEFAULT_LM_STUDIO_BASE_URL,
         api_token: str | None = None,
-        reuse_cache: ReadinessReuseCache | None = None,
-        provider_generation: int = 0,
-        selections_generation: int = 0,
-        profile: ModelProfile | None = None,
     ) -> None:
         self._base_url = base_url
         self._api_token = api_token
-        self._reuse_cache = reuse_cache
-        self._provider_generation = provider_generation
-        self._selections_generation = selections_generation
-        self._profile = profile
         self._gateways: dict[asyncio.AbstractEventLoop, LMStudioGateway] = {}
         self._gateway_lock = threading.Lock()
         self._active_role_batches: dict[
@@ -157,39 +149,60 @@ class _FreshLMStudioEmbeddingGateway:
                 self._gateways[loop] = gateway
             return gateway
 
-    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+    def _active_role_batch_gateway(self) -> LMStudioGateway | None:
         loop = asyncio.get_running_loop()
-        text = args[1] if len(args) > 1 else kwargs.get("text")
-        if (
-            isinstance(text, str)
-            and text == "File Tagger LM Studio embedding readiness probe."
-            and self._reuse_cache is not None
-            and self._profile is not None
-        ):
-            reused = self._reuse_cache.lookup(
-                "embedding",
-                model=self._profile.model,
-                digest=self._profile.digest,
-                provider_generation=self._provider_generation,
-                selections_generation=self._selections_generation,
-            )
-            if reused is not None:
-                dimensions = reused.dimensions or self._profile.dimensions
-                if dimensions is not None:
-                    return (tuple([0.1] * dimensions),)
         with self._gateway_lock:
             active_role_batch = self._active_role_batches.get(loop, 0) > 0
         if active_role_batch:
-            return await self._gateway_for_loop().embed(*args, **kwargs)
+            return self._gateway_for_loop()
+        return None
+
+    async def _invoke(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        gateway = self._active_role_batch_gateway()
+        if gateway is not None:
+            return await getattr(gateway, method_name)(*args, **kwargs)
 
         gateway = LMStudioGateway(
             self._base_url,
             api_token=self._api_token,
         )
         try:
-            return await gateway.embed(*args, **kwargs)
+            return await getattr(gateway, method_name)(*args, **kwargs)
         finally:
             await gateway.close()
+
+    async def model_profile(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("model_profile", *args, **kwargs)
+
+    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("embed", *args, **kwargs)
+
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("chat", *args, **kwargs)
+
+    async def chat_stream(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        gateway = self._active_role_batch_gateway()
+        if gateway is not None:
+            async for chunk in gateway.chat_stream(*args, **kwargs):
+                yield chunk
+            return
+
+        gateway = LMStudioGateway(
+            self._base_url,
+            api_token=self._api_token,
+        )
+        try:
+            async for chunk in gateway.chat_stream(*args, **kwargs):
+                yield chunk
+        finally:
+            await gateway.close()
+
+    async def system_one(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("system_one", *args, **kwargs)
 
     @asynccontextmanager
     async def role_batch(
@@ -229,20 +242,92 @@ class _FreshLMStudioEmbeddingGateway:
             await gateway.close()
 
 
-class _FreshGeminiEmbeddingGateway:
-    """Create and close one Gemini gateway per event-loop invocation."""
+class _FreshLMStudioEmbeddingGateway(_FreshLMStudioGateway):
+    """Reuse readiness probes while isolating embedding event loops."""
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_LM_STUDIO_BASE_URL,
+        api_token: str | None = None,
+        reuse_cache: ReadinessReuseCache | None = None,
+        provider_generation: int = 0,
+        selections_generation: int = 0,
+        profile: ModelProfile | None = None,
+    ) -> None:
+        super().__init__(base_url, api_token)
+        self._reuse_cache = reuse_cache
+        self._provider_generation = provider_generation
+        self._selections_generation = selections_generation
+        self._profile = profile
+
+    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+        text = args[1] if len(args) > 1 else kwargs.get("text")
+        if (
+            isinstance(text, str)
+            and text == "File Tagger LM Studio embedding readiness probe."
+            and self._reuse_cache is not None
+            and self._profile is not None
+        ):
+            reused = self._reuse_cache.lookup(
+                "embedding",
+                model=self._profile.model,
+                digest=self._profile.digest,
+                provider_generation=self._provider_generation,
+                selections_generation=self._selections_generation,
+            )
+            if reused is not None:
+                dimensions = reused.dimensions or self._profile.dimensions
+                if dimensions is not None:
+                    return (tuple([0.1] * dimensions),)
+        return await super().embed(*args, **kwargs)
+
+
+class _FreshGeminiGateway:
+    """Create and close Gemini gateways within each async invocation."""
 
     provider = "gemini"
 
     def __init__(self, api_key: str) -> None:
         self._api_key = api_key
 
-    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+    async def _invoke(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         gateway = GeminiGateway(self._api_key)
         try:
-            return await gateway.embed(*args, **kwargs)
+            method = getattr(gateway, method_name)
+            return await method(*args, **kwargs)
         finally:
             await gateway.close()
+
+    async def model_profile(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("model_profile", *args, **kwargs)
+
+    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("embed", *args, **kwargs)
+
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("chat", *args, **kwargs)
+
+    async def chat_stream(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        gateway = GeminiGateway(self._api_key)
+        try:
+            async for chunk in gateway.chat_stream(*args, **kwargs):
+                yield chunk
+        finally:
+            await gateway.close()
+
+    async def system_one(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("system_one", *args, **kwargs)
+
+    async def close(self) -> None:
+        return None
+
+
+class _FreshGeminiEmbeddingGateway(_FreshGeminiGateway):
+    """Compatibility marker for the embedding-only Gemini gateway."""
 
 
 class ModernRuntime:
@@ -324,6 +409,7 @@ class ModernRuntime:
         self._indexing_service_generation = 0
         self._provider_generation = 0
         self._lock = threading.Lock()
+        self._provider_retirement: Future[None] | None = None
         self._contextual_rag_lock = threading.Lock()
         self._contextual_rag_condition = threading.Condition(
             self._contextual_rag_lock
@@ -571,6 +657,7 @@ class ModernRuntime:
 
     def _close_retired_gateways(self, gateways: Iterable[Any]) -> None:
         seen: set[int] = set()
+        failures: list[Exception] = []
         for gateway in gateways:
             identity = id(gateway)
             if identity in seen:
@@ -583,8 +670,103 @@ class ModernRuntime:
                 result = close()
                 if hasattr(result, "__await__"):
                     asyncio.run(result)
-            except Exception:
-                logger.debug("Closing a retired provider gateway failed.")
+            except Exception as exc:
+                failures.append(exc)
+                logger.warning(
+                    "Closing a retired provider gateway failed.",
+                    exc_info=True,
+                )
+        if failures:
+            raise RuntimeError(
+                "A retired provider gateway could not be closed."
+            ) from failures[0]
+
+    def _retire_provider_resources_async(
+        self,
+        retired_session_ids: Iterable[str],
+        gateways: Iterable[Any],
+    ) -> Future[None]:
+        completion: Future[None] = Future()
+        session_ids = tuple(retired_session_ids)
+        retired_gateways = tuple(gateways)
+        with self._lock:
+            previous = self._provider_retirement
+            if (
+                not session_ids
+                and not retired_gateways
+                and (previous is None or previous.done())
+            ):
+                completion.set_result(None)
+                return completion
+            self._provider_retirement = completion
+
+        def retire() -> None:
+            try:
+                if previous is not None and previous is not completion:
+                    try:
+                        previous.result()
+                    except Exception:
+                        logger.debug(
+                            "An earlier provider retirement failed; continuing "
+                            "with the queued retirement."
+                        )
+                for session_id in session_ids:
+                    with self._contextual_rag_condition:
+                        while (
+                            session_id in self._retired_contextual_rag
+                            and self._contextual_rag_active.get(session_id, 0) > 0
+                        ):
+                            self._contextual_rag_condition.wait()
+                    self._close_retired_contextual_rag(session_id)
+                self._close_retired_gateways(retired_gateways)
+            except BaseException as exc:
+                if not completion.done():
+                    completion.set_exception(exc)
+            else:
+                if not completion.done():
+                    completion.set_result(None)
+
+        thread = threading.Thread(
+            target=retire,
+            name="file-tagger-provider-retirement",
+            daemon=True,
+        )
+        thread.start()
+        return completion
+
+    def _start_readiness_after_retirement(
+        self,
+        retirement: Future[None],
+    ) -> Future[ReadinessReport | None]:
+        if retirement.done():
+            retirement.result()
+            return self.start_readiness()
+
+        completion: Future[ReadinessReport | None] = Future()
+
+        def start_readiness(retired: Future[None]) -> None:
+            try:
+                retired.result()
+                readiness = self.start_readiness()
+            except BaseException as exc:
+                if not completion.done():
+                    completion.set_exception(exc)
+                return
+
+            def publish_report(ready: Future[ReadinessReport | None]) -> None:
+                try:
+                    report = ready.result()
+                except BaseException as exc:
+                    if not completion.done():
+                        completion.set_exception(exc)
+                else:
+                    if not completion.done():
+                        completion.set_result(report)
+
+            readiness.add_done_callback(publish_report)
+
+        retirement.add_done_callback(start_readiness)
+        return completion
 
     def wait_for_readiness(
         self,
@@ -760,15 +942,16 @@ class ModernRuntime:
                     retired_session_ids.append(session_id)
                 self._contextual_rag_condition.notify_all()
 
-        for session_id in retired_session_ids:
-            self._close_retired_contextual_rag(session_id)
-        self._close_retired_gateways(old_gateways)
-        return self.start_readiness()
+        retirement = self._retire_provider_resources_async(
+            retired_session_ids,
+            old_gateways,
+        )
+        return self._start_readiness_after_retirement(retirement)
 
     def apply_model_selections(
         self,
         selections: Mapping[str, str | None],
-    ) -> Future[ReadinessReport | None]:
+    ) -> Future[None]:
         allowed_roles = {"embedding", "decision", "generation"}
         unknown_roles = set(selections).difference(allowed_roles)
         if unknown_roles:
@@ -860,12 +1043,10 @@ class ModernRuntime:
                     )
                     retired_session_ids.append(session_id)
                 self._contextual_rag_condition.notify_all()
-        for session_id in retired_session_ids:
-            self._close_retired_contextual_rag(session_id)
-        self._close_retired_gateways(old_gateways)
-        completion = Future()
-        completion.set_result(self._model_readiness)
-        return completion
+        return self._retire_provider_resources_async(
+            retired_session_ids,
+            old_gateways,
+        )
 
     def _initialize_readiness(
         self,
@@ -957,18 +1138,14 @@ class ModernRuntime:
             if generation_profile is not None:
                 if provider == "gemini":
                     if gemini_api_key:
-                        try:
-                            generation_gateway = GeminiGateway(gemini_api_key)
-                        except Exception:
-                            generation_gateway = None
-                else:
-                    try:
-                        generation_gateway = LMStudioGateway(
-                            lmstudio_base_url,
-                            api_token=lmstudio_api_token,
+                        generation_gateway = _FreshGeminiGateway(
+                            gemini_api_key
                         )
-                    except Exception:
-                        generation_gateway = None
+                else:
+                    generation_gateway = _FreshLMStudioGateway(
+                        lmstudio_base_url,
+                        api_token=lmstudio_api_token,
+                    )
             if embedding_profile is not None and self.session_factory is not None:
                 if provider == "gemini":
                     embedding_gateway = _FreshGeminiEmbeddingGateway(
@@ -1000,33 +1177,25 @@ class ModernRuntime:
             if generation_profile is not None or decision_profile is not None:
                 if provider == "gemini":
                     if gemini_api_key:
-                        try:
-                            if generation_profile is not None:
-                                candidate_gateway = GeminiGateway(gemini_api_key)
-                            if decision_profile is not None:
-                                decision_gateway = GeminiGateway(gemini_api_key)
-                        except Exception:
-                            if candidate_gateway is None:
-                                candidate_gateway = None
-                            if decision_gateway is None:
-                                decision_gateway = None
-                else:
-                    try:
                         if generation_profile is not None:
-                            candidate_gateway = LMStudioGateway(
-                                lmstudio_base_url,
-                                api_token=lmstudio_api_token,
+                            candidate_gateway = _FreshGeminiGateway(
+                                gemini_api_key
                             )
                         if decision_profile is not None:
-                            decision_gateway = LMStudioGateway(
-                                lmstudio_base_url,
-                                api_token=lmstudio_api_token,
+                            decision_gateway = _FreshGeminiGateway(
+                                gemini_api_key
                             )
-                    except Exception:
-                        if candidate_gateway is None:
-                            candidate_gateway = None
-                        if decision_gateway is None:
-                            decision_gateway = None
+                else:
+                    if generation_profile is not None:
+                        candidate_gateway = _FreshLMStudioGateway(
+                            lmstudio_base_url,
+                            api_token=lmstudio_api_token,
+                        )
+                    if decision_profile is not None:
+                        decision_gateway = _FreshLMStudioGateway(
+                            lmstudio_base_url,
+                            api_token=lmstudio_api_token,
+                        )
 
             published_service = False
             with self._lock:

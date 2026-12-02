@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 import inspect
+import logging
 import queue
 from typing import Any
 
@@ -37,6 +38,7 @@ from ..domain.readiness import (
 
 
 NO_COMPATIBLE_MODEL = "No compatible installed model"
+logger = logging.getLogger(__name__)
 
 
 class AIProviderSettingsDialog(QDialog):
@@ -750,6 +752,23 @@ class AIProviderSettingsDialog(QDialog):
         }
         return snapshot
 
+    @staticmethod
+    def _observe_background_result(result: Any, operation: str) -> None:
+        if not isinstance(result, Future):
+            return
+
+        def report_failure(future: Future[Any]) -> None:
+            try:
+                future.result()
+            except Exception:
+                logger.warning(
+                    "AI provider %s failed in the background.",
+                    operation,
+                    exc_info=True,
+                )
+
+        result.add_done_callback(report_failure)
+
     def _restore_model_selection_ui(
         self,
         models: Mapping[str, str | None] | None,
@@ -791,13 +810,17 @@ class AIProviderSettingsDialog(QDialog):
         models = snapshot.get("lmstudio_models")
         if callable(self._model_selection_applier):
             try:
-                self._model_selection_applier(dict(models))
+                result = self._model_selection_applier(dict(models))
+                self._observe_background_result(
+                    result,
+                    "rollback model retirement",
+                )
             except Exception:
                 pass
 
         if callable(self._provider_applier):
             try:
-                self._provider_applier(
+                result = self._provider_applier(
                     snapshot["provider"],
                     lmstudio_base_url=snapshot["lmstudio_base_url"],
                     lmstudio_api_token=token,
@@ -805,6 +828,10 @@ class AIProviderSettingsDialog(QDialog):
                     persist=False,
                     clear_lmstudio_token=token is None,
                     clear_gemini_key=key is None,
+                )
+                self._observe_background_result(
+                    result,
+                    "rollback provider readiness",
                 )
             except Exception:
                 pass
@@ -1472,6 +1499,37 @@ class AIProviderSettingsDialog(QDialog):
             models = dict(self._lmstudio_draft_models)
         self.cancel_pending_refresh()
 
+        changed = provider != snapshot["provider"]
+        if provider == "lmstudio":
+            stored_models = snapshot.get("lmstudio_models")
+            changed = changed or models != (
+                dict(stored_models)
+                if isinstance(stored_models, Mapping)
+                else {}
+            )
+            base_url = self.lmstudio_base_url.text().strip()
+            changed = changed or base_url != snapshot["lmstudio_base_url"]
+            token = self.lmstudio_api_token.text().strip()
+            desired_token = (
+                None
+                if self._clear_lmstudio_token
+                else token or snapshot["lmstudio_api_token"]
+            )
+            changed = changed or desired_token != snapshot["lmstudio_api_token"]
+        else:
+            key = self.gemini_api_key.text().strip()
+            desired_key = (
+                None
+                if self._clear_gemini_key
+                else key or snapshot["gemini_api_key"]
+            )
+            changed = changed or desired_key != snapshot["gemini_api_key"]
+
+        if not changed:
+            self._runtime_draft_snapshot = None
+            super().accept()
+            return True
+
         if provider == "lmstudio":
             base_url = self.lmstudio_base_url.text()
             try:
@@ -1493,7 +1551,11 @@ class AIProviderSettingsDialog(QDialog):
             )
             if callable(self._model_selection_applier):
                 try:
-                    self._model_selection_applier(models)
+                    result = self._model_selection_applier(models)
+                    self._observe_background_result(
+                        result,
+                        "model application",
+                    )
                 except Exception as exc:
                     self._rollback_runtime_draft()
                     QMessageBox.warning(
@@ -1504,12 +1566,16 @@ class AIProviderSettingsDialog(QDialog):
                     return False
             if callable(self._provider_applier):
                 try:
-                    self._provider_applier(
+                    result = self._provider_applier(
                         "lmstudio",
                         lmstudio_base_url=base_url,
                         lmstudio_api_token=token_arg,
                         persist=False,
                         clear_lmstudio_token=self._clear_lmstudio_token,
+                    )
+                    self._observe_background_result(
+                        result,
+                        "readiness refresh",
                     )
                 except Exception as exc:
                     self._rollback_runtime_draft()
@@ -1558,7 +1624,7 @@ class AIProviderSettingsDialog(QDialog):
             key = self.gemini_api_key.text()
             if callable(self._provider_applier):
                 try:
-                    self._provider_applier(
+                    result = self._provider_applier(
                         "gemini",
                         gemini_api_key=(
                             key.strip()
@@ -1567,6 +1633,10 @@ class AIProviderSettingsDialog(QDialog):
                         ),
                         persist=False,
                         clear_gemini_key=self._clear_gemini_key,
+                    )
+                    self._observe_background_result(
+                        result,
+                        "readiness refresh",
                     )
                 except Exception as exc:
                     self._rollback_runtime_draft()

@@ -18,6 +18,7 @@ from .infrastructure.app_paths import AppPaths
 from .security.password_vault import CredentialStatus, PasswordVault
 from .adapters.lmstudio.urls import (
     DEFAULT_LM_STUDIO_BASE_URL,
+    LEGACY_LM_STUDIO_BASE_URLS,
     validate_lmstudio_base_url,
 )
 
@@ -185,6 +186,12 @@ class Config:
             config["ai_provider"] = "lmstudio"
         config.setdefault("gemini_api_key", None)
         config.setdefault("lmstudio_base_url", DEFAULT_LM_STUDIO_BASE_URL)
+        lmstudio_base_url = config["lmstudio_base_url"]
+        if (
+            isinstance(lmstudio_base_url, str)
+            and lmstudio_base_url in LEGACY_LM_STUDIO_BASE_URLS
+        ):
+            config["lmstudio_base_url"] = DEFAULT_LM_STUDIO_BASE_URL
         config.setdefault("lmstudio_api_token", None)
         config.setdefault("lmstudio_models", {})
         return config

@@ -12,7 +12,22 @@ def test_config_defaults_to_lmstudio_provider(
     config = Config("test-password")
 
     assert config.get_ai_provider() == "lmstudio"
+    assert config.get_lmstudio_base_url() == "http://localhost:1235/v1"
     assert config.get_gemini_api_key() is None
+
+
+def test_config_migrates_legacy_lmstudio_port(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "legacy-lmstudio"))
+
+    config = Config("test-password")
+    config.config_data["lmstudio_base_url"] = "http://127.0.0.1:1234"
+    config.save()
+
+    reloaded = Config("test-password")
+
+    assert reloaded.get_lmstudio_base_url() == "http://localhost:1235/v1"
 
 
 def test_config_normalizes_legacy_ollama_provider(
@@ -35,7 +50,7 @@ def test_lmstudio_settings_round_trip_only_through_encrypted_config(
     monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "lmstudio"))
 
     config = Config("test-password")
-    config.set_lmstudio_base_url("http://127.0.0.1:1234")
+    config.set_lmstudio_base_url("http://localhost:1235/v1")
     config.set_lmstudio_api_token("lm-studio-test-token")
     config.set_lmstudio_models(
         {
@@ -48,7 +63,7 @@ def test_lmstudio_settings_round_trip_only_through_encrypted_config(
     reloaded = Config("test-password")
     encrypted = config.paths.config_file.read_bytes()
 
-    assert reloaded.get_lmstudio_base_url() == "http://127.0.0.1:1234"
+    assert reloaded.get_lmstudio_base_url() == "http://localhost:1235/v1"
     assert reloaded.get_lmstudio_api_token() == "lm-studio-test-token"
     assert reloaded.get_lmstudio_models() == {
         "generation": "llm-key",
@@ -85,7 +100,6 @@ def test_lmstudio_model_selections_validate_three_known_roles(
     [
         "https://127.0.0.1:1234",
         "http://example.com:1234",
-        "http://127.0.0.1:1234/v1",
         "http://127.0.0.1:1234?mode=test",
         "http://user:pass@127.0.0.1:1234",
         "http://127.0.0.1",
@@ -95,6 +109,22 @@ def test_lmstudio_model_selections_validate_three_known_roles(
 def test_invalid_lmstudio_base_url_is_rejected(base_url: str) -> None:
     with pytest.raises(ValueError, match="LM Studio base URL"):
         validate_lmstudio_base_url(base_url)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "normalized"),
+    [
+        ("http://127.0.0.1:1234", "http://127.0.0.1:1234"),
+        ("http://127.0.0.1:1234/", "http://127.0.0.1:1234"),
+        ("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234/v1"),
+        ("http://localhost:1234/v1/", "http://localhost:1234/v1"),
+    ],
+)
+def test_lmstudio_base_url_accepts_and_normalizes_v1(
+    base_url: str,
+    normalized: str,
+) -> None:
+    assert validate_lmstudio_base_url(base_url) == normalized
 
 
 def test_gemini_key_round_trips_in_encrypted_config(

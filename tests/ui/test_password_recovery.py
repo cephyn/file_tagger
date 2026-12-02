@@ -25,6 +25,98 @@ def test_login_exposes_forgot_password_dialog(qtbot, monkeypatch) -> None:
     assert len(opened) == 1
 
 
+def test_failed_login_returns_to_retry_state(qtbot) -> None:
+    from file_tagger.login import LoginScreen
+
+    screen = LoginScreen()
+    qtbot.addWidget(screen)
+    screen.show()
+    screen.password_input.setText("wrong-password")
+
+    screen.progress_frame.setVisible(True)
+    screen.progress_bar.setValue(100)
+    screen.status_label.setText("Error: Password authentication failed.")
+
+    screen.show_error("Password authentication failed.")
+
+    assert screen.password_input.isEnabled()
+    assert screen.login_button.isEnabled()
+    assert screen.login_button.text() == "Retry"
+    assert screen.forgot_password_button.isEnabled()
+    assert screen.error_label.isVisible()
+    assert not screen.progress_frame.isVisible()
+    assert screen.progress_bar.value() == 0
+    assert screen.status_label.text() == "Initializing..."
+
+
+def test_failed_initialization_enables_retry(qtbot, monkeypatch) -> None:
+    from file_tagger.login import LoginScreen
+
+    screen = LoginScreen()
+    qtbot.addWidget(screen)
+    cleaned_up = []
+    monkeypatch.setattr(
+        screen,
+        "cleanup_worker",
+        lambda: cleaned_up.append(True),
+    )
+
+    screen.password_input.setText("wrong-password")
+    screen.progress_frame.setVisible(True)
+    screen.progress_bar.setValue(100)
+
+    screen.on_initialization_finished((None, None, None))
+
+    assert screen.password_input.isEnabled()
+    assert screen.login_button.isEnabled()
+    assert screen.login_button.text() == "Retry"
+    assert screen.forgot_password_button.isEnabled()
+    assert not screen.progress_frame.isVisible()
+    assert "Incorrect password" in screen.error_label.text()
+    assert cleaned_up == [True]
+
+
+def test_retry_button_starts_a_second_login_attempt(qtbot, monkeypatch) -> None:
+    from file_tagger import login
+
+    worker_passwords = []
+
+    class FakeSignal:
+        def connect(self, callback):
+            del callback
+
+        def disconnect(self):
+            pass
+
+    class FakeWorker:
+        def __init__(self, password):
+            worker_passwords.append(password)
+            self.progress_signal = FakeSignal()
+            self.finished_signal = FakeSignal()
+
+        def start(self):
+            pass
+
+        def isRunning(self):
+            return False
+
+    monkeypatch.setattr(login, "InitializationWorker", FakeWorker)
+
+    screen = login.LoginScreen()
+    qtbot.addWidget(screen)
+    screen.show()
+    screen.show_error("Password authentication failed.")
+    screen.password_input.setText("second-password")
+
+    qtbot.mouseClick(screen.login_button, Qt.MouseButton.LeftButton)
+
+    assert worker_passwords == ["second-password"]
+    assert not screen.password_input.isEnabled()
+    assert not screen.login_button.isEnabled()
+    assert screen.login_button.text() == "Logging in..."
+    assert screen.progress_frame.isVisible()
+
+
 def test_recovery_dialog_rejects_mismatched_passwords(
     qtbot, monkeypatch
 ) -> None:

@@ -2,7 +2,18 @@ import ipaddress
 from urllib.parse import urlsplit
 
 
-DEFAULT_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234"
+DEFAULT_LM_STUDIO_BASE_URL = "http://localhost:1235/v1"
+
+LEGACY_LM_STUDIO_BASE_URLS = frozenset({
+    "http://127.0.0.1:1234",
+    "http://127.0.0.1:1234/",
+    "http://127.0.0.1:1234/v1",
+    "http://127.0.0.1:1234/v1/",
+    "http://localhost:1234",
+    "http://localhost:1234/",
+    "http://localhost:1234/v1",
+    "http://localhost:1234/v1/",
+})
 
 
 def validate_lmstudio_base_url(base_url: str) -> str:

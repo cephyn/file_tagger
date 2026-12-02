@@ -199,7 +199,11 @@ def _parse_decisions(
     response: Any,
     question_candidates: Mapping[str, _Candidate],
 ) -> tuple[TagDecision, ...]:
-    answers = _required_field(response, "answers", "System One response")
+    answers = (
+        response.get("answers", response)
+        if isinstance(response, Mapping)
+        else _required_field(response, "answers", "System One response")
+    )
     if not isinstance(answers, Mapping):
         raise ValueError("System One answers must be a mapping.")
 
@@ -287,16 +291,6 @@ def _parse_choice(
     if selected_probability < highest_probability:
         raise ValueError(
             f"System One selected choice {selected!r} is not the highest probability."
-        )
-    if not math.isclose(
-        confidence,
-        selected_probability,
-        rel_tol=0.0,
-        abs_tol=DISTRIBUTION_TOLERANCE,
-    ):
-        raise ValueError(
-            "System One choice confidence does not match the selected probability "
-            f"within tolerance {DISTRIBUTION_TOLERANCE:g}."
         )
     if selected == "accept":
         return "accept", confidence

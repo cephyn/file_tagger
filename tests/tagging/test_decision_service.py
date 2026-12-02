@@ -126,6 +126,33 @@ def test_tag_decision_uses_one_installed_model_request() -> None:
     assert len(gateway.calls[0]["questions"]) == 3
 
 
+def test_decision_service_accepts_native_lmstudio_answers_mapping() -> None:
+    class BareAnswersGateway:
+        async def system_one(
+            self,
+            model: str,
+            *,
+            state: Any,
+            questions: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            del model, state
+            return {
+                name: choice("accept", 0.9)
+                for name in questions
+            }
+
+    result = decide_tags(
+        "encounter table",
+        ["dungeon"],
+        model="decision-key",
+        gateway=BareAnswersGateway(),
+    )
+
+    assert [(item.tag, item.decision) for item in result.decisions] == [
+        ("dungeon", "accept")
+    ]
+
+
 def test_decision_gateway_never_falls_back_to_inference_chat() -> None:
     class LMStudioShapedGateway:
         def __init__(self) -> None:
@@ -295,6 +322,27 @@ def test_unknown_candidates_fail_visibly() -> None:
         decide_tags("document", ["dungeon"], gateway=gateway)
 
 
+def test_choice_confidence_may_differ_from_selected_probability() -> None:
+    gateway = FakeGateway(
+        [
+            {
+                "type": "choice",
+                "choice": "accept",
+                "probabilities": {
+                    "accept": 0.8463148287999273,
+                    "reject": 0.05334046443394607,
+                    "review": 0.10034470676612678,
+                },
+                "confidence": 0.7694722431998907,
+            }
+        ]
+    )
+
+    result = decide_tags("document", ["dungeon"], gateway=gateway)
+
+    assert result.accepted[0].confidence == pytest.approx(0.7694722431998907)
+
+
 @pytest.mark.parametrize(
     "answer, message",
     [
@@ -332,19 +380,6 @@ def test_unknown_candidates_fail_visibly() -> None:
                 "confidence": 0.1,
             },
             "highest",
-        ),
-        (
-            {
-                "type": "choice",
-                "choice": "accept",
-                "probabilities": {
-                    "accept": 0.8,
-                    "reject": 0.1,
-                    "review": 0.1,
-                },
-                "confidence": 0.7,
-            },
-            "confidence",
         ),
         (
             {

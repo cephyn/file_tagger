@@ -1,4 +1,4 @@
-\---
+---
 
 name: mai-code-lead
 
@@ -6,9 +6,9 @@ description: Default coding agent on MAI Code 2 that delegates subagent tasks to
 
 model: mai-code-2
 
-agents: \['mai-code-flash-sub']
+agents: ['mai-code-flash-sub']
 
-\---
+---
 
 
 

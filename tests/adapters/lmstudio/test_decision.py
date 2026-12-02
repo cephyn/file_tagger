@@ -14,10 +14,29 @@ from file_tagger.domain.errors import (
 )
 
 
+def _loaded_decision_catalog() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "models": [
+                {
+                    "key": "decision-key",
+                    "display_name": "Decision",
+                    "type": "decision",
+                    "max_context_length": 8192,
+                    "loaded_instances": [{"id": "decision-instance"}],
+                }
+            ]
+        },
+    )
+
+
 def test_system_one_posts_exact_native_request() -> None:
     seen: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/models":
+            return _loaded_decision_catalog()
         payload = json.loads(request.content)
         seen.update(payload)
         assert request.method == "POST"
@@ -93,7 +112,8 @@ def test_system_one_http_errors_are_translated(
     error_type: type[Exception],
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return _loaded_decision_catalog()
         return httpx.Response(status_code, json={"error": "secret-state"})
 
     gateway = LMStudioGateway(
@@ -115,7 +135,8 @@ def test_system_one_http_errors_are_translated(
 
 def test_system_one_timeout_malformed_json_and_missing_answers() -> None:
     def timeout_handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return _loaded_decision_catalog()
         raise httpx.TimeoutException("slow")
 
     timeout_gateway = LMStudioGateway(
@@ -131,7 +152,8 @@ def test_system_one_timeout_malformed_json_and_missing_answers() -> None:
         )
 
     def malformed_handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return _loaded_decision_catalog()
         return httpx.Response(200, content=b"<html>")
 
     malformed_gateway = LMStudioGateway(
@@ -147,7 +169,8 @@ def test_system_one_timeout_malformed_json_and_missing_answers() -> None:
         )
 
     def missing_handler(request: httpx.Request) -> httpx.Response:
-        del request
+        if request.url.path == "/api/v1/models":
+            return _loaded_decision_catalog()
         return httpx.Response(200, json={"not_answers": {}})
 
     missing_gateway = LMStudioGateway(

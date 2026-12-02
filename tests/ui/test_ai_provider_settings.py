@@ -570,7 +570,7 @@ def test_cancel_restores_lmstudio_model_snapshot(qtbot) -> None:
     assert model_applies[-1] == config.lmstudio_models
 
 
-def test_accept_applies_models_before_starting_provider_readiness(qtbot) -> None:
+def test_accept_without_changes_does_not_restart_provider_readiness(qtbot) -> None:
     config = Config()
     applied: list[tuple[str, object]] = []
     dialog = AIProviderSettingsDialog(
@@ -584,6 +584,30 @@ def test_accept_applies_models_before_starting_provider_readiness(qtbot) -> None
         ),
     )
     qtbot.addWidget(dialog)
+
+    assert dialog.accept()
+
+    assert applied == []
+
+
+def test_accept_applies_changed_models_before_starting_provider_readiness(
+    qtbot,
+) -> None:
+    config = Config()
+    applied: list[tuple[str, object]] = []
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: applied.append(
+            ("provider", (provider, settings))
+        ),
+        model_selection_applier=lambda models: applied.append(
+            ("models", dict(models))
+        ),
+    )
+    qtbot.addWidget(dialog)
+    dialog.model_selectors["generation"].addItem("draft-generation")
+    dialog.model_selectors["generation"].setCurrentText("draft-generation")
 
     assert dialog.accept()
 

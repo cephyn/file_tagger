@@ -94,8 +94,10 @@ class IndexingService:
             raise ValueError("An embedding gateway or embedder is required.")
         if selected_profile.dimensions not in {256, 512, 768}:
             raise ValueError("The embedding profile must use 256, 512, or 768 dimensions.")
-        if cloud_provider not in ("ollama", "gemini"):
-            raise ValueError("Cloud provider must be 'ollama' or 'gemini'.")
+        if cloud_provider not in ("ollama", "lmstudio", "gemini"):
+            raise ValueError(
+                "Cloud provider must be 'ollama', 'lmstudio', or 'gemini'."
+            )
         self._repository = repository
         self._extractor = extractor
         self._embedding_gateway = embedding_gateway
