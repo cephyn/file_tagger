@@ -37,6 +37,7 @@ decide_tags = decide_tags_async
 DEFAULT_CANDIDATE_MODEL = "inkling-2-mini"
 DEFAULT_MAX_TAG_CANDIDATES = 24
 DEFAULT_SEMANTIC_RESULT_LIMIT = 12
+DEFAULT_GENERATION_CANDIDATE_QUOTA = 12
 DEFAULT_CONFIRMATION_THRESHOLD = 0.7
 
 T = TypeVar("T")
@@ -320,7 +321,6 @@ async def recommend_tags_async(
                 provider="gemini",
             )
             raise CloudCostConfirmationRequiredError(estimate)
-        generation_limit = max_candidates
         if not lmstudio_generation_role_batch:
             resolved_candidate_digest = await _model_digest(
                 selected_gateway,
@@ -337,7 +337,7 @@ async def recommend_tags_async(
             )
 
         available_for_generation = (
-            generation_limit
+            min(DEFAULT_GENERATION_CANDIDATE_QUOTA, max_candidates)
             if len(bounded_existing) < max_candidates
             else 0
         )

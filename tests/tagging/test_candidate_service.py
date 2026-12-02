@@ -618,6 +618,43 @@ def test_recommendations_prefer_existing_tags_and_require_low_confidence_review(
     assert "reference" in gateway.chat_calls[0]["messages"][1]["content"]
 
 
+def test_generation_quota_caps_at_twelve_with_large_candidate_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import file_tagger.tagging.candidate_service as candidate_service
+
+    existing = tuple(f"existing-{index:02d}" for index in range(12))
+    captured_limits: list[int] = []
+
+    async def capture_generate_candidates(
+        gateway: Any,
+        **kwargs: Any,
+    ) -> tuple[str, ...]:
+        captured_limits.append(kwargs["limit"])
+        return ()
+
+    monkeypatch.setattr(
+        candidate_service,
+        "_generate_candidates",
+        capture_generate_candidates,
+    )
+
+    gateway = FakeGateway([])
+    recommend_tags(
+        "A document with a large existing semantic catalog.",
+        file_hash="large-catalog-quota",
+        extraction_version="docling-v1",
+        search=FakeSearch(existing),
+        gateway=gateway,
+        candidate_model="inkling-2-mini",
+        decision_model="nimble:9b",
+        max_candidates=24,
+        semantic_limit=12,
+    )
+
+    assert captured_limits == [12]
+
+
 def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
     search = FakeSearch(["SHADOWDARK"])
     gateway = FakeGateway(["shadowdark", "new tag"])
