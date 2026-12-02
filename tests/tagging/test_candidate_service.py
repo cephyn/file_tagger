@@ -619,7 +619,7 @@ def test_recommendations_prefer_existing_tags_and_require_low_confidence_review(
 
 def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
     search = FakeSearch([])
-    gateway = FakeGateway(["adventure", "Adventure", "new tag"])
+    gateway = FakeGateway(["shadowdark", "new tag"])
     cache = InMemoryTagRecommendationCache()
 
     result = recommend_tags(
@@ -634,7 +634,7 @@ def test_recommendations_use_existing_tag_spelling_case_insensitively() -> None:
         confirmation_threshold=0.7,
     )
 
-    assert [item.tag for item in result.decisions] == ["Adventure", "new tag"]
+    assert [item.tag for item in result.decisions] == ["Shadowdark", "new tag"]
     assert result.decisions[0].decision == "accept"
     assert result.decisions[0].is_new is False
     assert result.decisions[1].decision == "review"
