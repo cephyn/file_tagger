@@ -14,7 +14,7 @@ from .contracts import (
 
 ROLE_FEATURES = {
     "embedding": ("indexing", "search"),
-    "decision": ("tagging",),
+    "decision": ("tagging", "rag"),
     "generation": ("rag", "search"),
 }
 SUPPORTED_EMBEDDING_DIMENSIONS = frozenset({256, 512, 768})

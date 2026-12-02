@@ -111,7 +111,7 @@ def test_missing_decision_model_blocks_tagging() -> None:
     )
 
     assert report.ready is False
-    assert report.blocked_roles == ("tagging",)
+    assert report.blocked_roles == ("rag", "tagging")
     assert any("ollama pull nimble:9b" in item for item in report.instructions)
 
 

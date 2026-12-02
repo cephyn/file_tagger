@@ -24,7 +24,7 @@ from ..persistence.models import ModelProfileRecord
 
 ROLE_FEATURES = {
     "embedding": ("indexing", "search"),
-    "decision": ("tagging",),
+    "decision": ("tagging", "rag"),
     "generation": ("rag", "search"),
 }
 
