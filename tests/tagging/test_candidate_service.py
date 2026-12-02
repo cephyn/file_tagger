@@ -786,7 +786,9 @@ def test_recommendations_are_cache_hits_without_repeating_model_requests() -> No
     first = recommend_tags("research report", **kwargs)
     second = recommend_tags("research report", **kwargs)
 
-    assert second == first
+    assert first.served_from_cache is False
+    assert second.served_from_cache is True
+    assert second == first.model_copy(update={"served_from_cache": True})
     assert len(gateway.chat_calls) == 1
     assert len(gateway.decision_calls) == 1
     assert len(search.calls) == 2

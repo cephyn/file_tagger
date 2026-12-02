@@ -482,7 +482,7 @@ def test_manager_passes_runtime_readiness_to_dialog(qtbot, monkeypatch) -> None:
         def exec(self) -> int:
             return 0
 
-    monkeypatch.setattr(module, "OllamaSettingsDialog", Dialog)
+    monkeypatch.setattr(module, "AIProviderSettingsDialog", Dialog)
 
     manager.show_ollama_settings()
 
@@ -525,7 +525,7 @@ def test_manager_does_not_duplicate_dialog_selection_applier(qtbot, monkeypatch)
         def selected_models(self) -> dict[str, str | None]:
             return selections
 
-    monkeypatch.setattr(module, "OllamaSettingsDialog", Dialog)
+    monkeypatch.setattr(module, "AIProviderSettingsDialog", Dialog)
 
     manager.show_ollama_settings()
 

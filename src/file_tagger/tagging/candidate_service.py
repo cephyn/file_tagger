@@ -301,7 +301,7 @@ async def recommend_tags_async(
                     )
                     if refreshed != cached:
                         cache.store(refreshed)
-                    return refreshed
+                    return refreshed.model_copy(update={"served_from_cache": True})
 
             if not cost_confirmed:
                 estimate = estimate_cloud_cost(
@@ -362,7 +362,7 @@ async def recommend_tags_async(
                 )
                 if refreshed != cached:
                     cache.store(refreshed)
-                return refreshed
+                return refreshed.model_copy(update={"served_from_cache": True})
 
         if not lmstudio_generation_role_batch:
             resolved_candidate_digest = await _model_digest(

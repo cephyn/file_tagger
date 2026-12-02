@@ -35,6 +35,7 @@ class CachedTagRecommendations(DomainRecord):
         validation_alias=AliasChoices("decisions", "recommendations", "suggestions"),
     )
     cached_at: datetime = Field(default_factory=utc_now)
+    served_from_cache: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
     def require_model_identity(self) -> "CachedTagRecommendations":

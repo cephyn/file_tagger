@@ -709,13 +709,100 @@ def test_tag_suggestion_dialog_splits_typed_existing_and_new_decisions(
         str(source),
     )
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.analysis_running)
 
     assert dialog.existing_list.itemWidget(
         dialog.existing_list.item(0)
     ).tag_name == "dungeon"
     assert dialog.new_list.itemWidget(dialog.new_list.item(0)).tag_name == "flooded ruin"
     dialog.analyze_file(force_refresh=True)
+    qtbot.waitUntil(lambda: not dialog.analysis_running)
     assert calls == [False, True]
+
+
+def test_tag_suggestion_dialog_runs_analysis_off_ui_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    qtbot: Any,
+) -> None:
+    import threading
+
+    from file_tagger import tag_suggestion
+
+    source = tmp_path / "threaded.txt"
+    source.write_text("threaded analysis", encoding="utf-8")
+    analysis_threads: list[threading.Thread] = []
+
+    def recommend(self: Any, file_path: str, **kwargs: Any) -> CachedTagRecommendations:
+        del self, kwargs
+        analysis_threads.append(threading.current_thread())
+        return CachedTagRecommendations(
+            file_path=file_path,
+            file_hash="hash",
+            model_digest="model",
+        )
+
+    monkeypatch.setattr(
+        tag_suggestion.TagSuggester,
+        "recommend_tags_for_file",
+        recommend,
+    )
+
+    dialog = tag_suggestion.TagSuggestionDialog(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        str(source),
+    )
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.analysis_running)
+
+    assert analysis_threads
+    assert analysis_threads[0] is not threading.main_thread()
+
+
+@pytest.mark.parametrize(
+    ("served_from_cache", "expected_label"),
+    [
+        (True, "Cache hit"),
+        (False, "Cache miss"),
+    ],
+)
+def test_tag_suggestion_dialog_cache_label_reports_hit_or_miss(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    qtbot: Any,
+    served_from_cache: bool,
+    expected_label: str,
+) -> None:
+    from file_tagger import tag_suggestion
+
+    source = tmp_path / "cached.txt"
+    source.write_text("cache label", encoding="utf-8")
+
+    def recommend(self: Any, file_path: str, **kwargs: Any) -> CachedTagRecommendations:
+        del self, kwargs
+        return CachedTagRecommendations(
+            file_path=file_path,
+            file_hash="hash",
+            model_digest="model",
+            served_from_cache=served_from_cache,
+        )
+
+    monkeypatch.setattr(
+        tag_suggestion.TagSuggester,
+        "recommend_tags_for_file",
+        recommend,
+    )
+
+    dialog = tag_suggestion.TagSuggestionDialog(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        str(source),
+    )
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.analysis_running)
+
+    assert dialog.cache_label.text().startswith(expected_label)
 
 
 def test_tag_suggestion_dialog_logs_analysis_exception(
@@ -766,6 +853,7 @@ def test_tag_suggestion_dialog_logs_analysis_exception(
             str(source),
         )
         qtbot.addWidget(dialog)
+        qtbot.waitUntil(lambda: not dialog.analysis_running)
     finally:
         tag_logger.removeHandler(handler)
         tag_logger.setLevel(original_level)
@@ -865,6 +953,12 @@ def test_document_state_raw_reads_csv_as_text(
         tag_suggestion,
         "extract_document",
         unexpected_extraction,
+    )
+    # Windows maps .csv to application/vnd.ms-excel via the registry, so pin the type.
+    monkeypatch.setattr(
+        tag_suggestion,
+        "mimetypes",
+        SimpleNamespace(guess_type=lambda *_args, **_kwargs: ("text/csv", None)),
     )
 
     state = tag_suggestion._document_state(str(source))

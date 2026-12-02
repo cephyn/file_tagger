@@ -2,7 +2,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
                             QLabel, QListWidget, QMessageBox,
                             QListWidgetItem, QProgressBar, QWidget, QApplication,
                             QTextEdit)
-from PySide6.QtCore import Qt, QSize, Signal, QEvent
+from PySide6.QtCore import QThread, Qt, QSize, Signal, QEvent
 from PySide6.QtGui import QColor
 from sqlalchemy import inspect
 from sqlalchemy.orm import Session
@@ -1588,6 +1588,50 @@ class ConfidenceWidget(QWidget):
         # No longer emit signal for the whole widget
         super().mousePressEvent(event)
 
+_ACTIVE_TAG_ANALYSIS_WORKERS: set["TagAnalysisWorker"] = set()
+
+
+class TagAnalysisWorker(QThread):
+    """Runs tag analysis off the UI thread so the dialog stays responsive."""
+
+    result_ready = Signal(object, bool)
+    failure = Signal(object, bool)
+
+    def __init__(
+        self,
+        tag_suggester: TagSuggester,
+        file_path: str,
+        *,
+        force_refresh: bool,
+        cost_confirmed: bool,
+    ) -> None:
+        super().__init__()
+        self.tag_suggester = tag_suggester
+        self.file_path = file_path
+        self.force_refresh = force_refresh
+        self.cost_confirmed = cost_confirmed
+
+    def run(self) -> None:
+        try:
+            result = self.tag_suggester.recommend_tags_for_file(
+                self.file_path,
+                force_refresh=self.force_refresh,
+                cost_confirmed=self.cost_confirmed,
+            )
+        except CloudCostConfirmationRequiredError as exc:
+            self.failure.emit(exc, self.force_refresh)
+            return
+        except Exception as exc:
+            logger.exception(
+                "Tag analysis failed for file=%s force_refresh=%s",
+                self.file_path,
+                self.force_refresh,
+            )
+            self.failure.emit(exc, self.force_refresh)
+            return
+        self.result_ready.emit(result, self.force_refresh)
+
+
 class TagSuggestionDialog(QDialog):
     def __init__(
         self,
@@ -1611,6 +1655,7 @@ class TagSuggestionDialog(QDialog):
             db_session,
             modern_runtime=modern_runtime,
         )
+        self._analysis_worker: TagAnalysisWorker | None = None
         self.initUI()
         self.analyze_file()
         
@@ -1683,6 +1728,8 @@ class TagSuggestionDialog(QDialog):
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.reject)
         
+        self.apply_btn = apply_btn
+        self.retry_btn = retry_btn
         button_layout.addWidget(apply_btn)
         button_layout.addWidget(retry_btn)
         button_layout.addWidget(close_btn)
@@ -1721,23 +1768,52 @@ class TagSuggestionDialog(QDialog):
         dialog = TagExplanationDialog(tag_name, confidence, explanation, self)
         dialog.exec()
         
+    @property
+    def analysis_running(self) -> bool:
+        return self._analysis_worker is not None
+
+    def _set_analysis_running(self, running: bool) -> None:
+        self.apply_btn.setEnabled(not running)
+        self.retry_btn.setEnabled(not running)
+        self.progress_bar.setRange(0, 0 if running else 100)
+
     def analyze_file(
         self,
         force_refresh: bool = False,
         *,
         cost_confirmed: bool = False,
     ) -> None:
-        """Analyze the file with the local candidate and decision services."""
+        """Start tag analysis on a worker thread; results arrive via signals."""
+        if self._analysis_worker is not None:
+            return
+        self.status_label.setText(
+            "Refreshing local tag decisions" if force_refresh else "Requesting tag decisions"
+        )
+        worker = TagAnalysisWorker(
+            self.tag_suggester,
+            self.file_path,
+            force_refresh=force_refresh,
+            cost_confirmed=cost_confirmed,
+        )
+        # Keeps a running thread referenced if the dialog is closed mid-analysis.
+        _ACTIVE_TAG_ANALYSIS_WORKERS.add(worker)
+        worker.finished.connect(
+            lambda worker=worker: _ACTIVE_TAG_ANALYSIS_WORKERS.discard(worker)
+        )
+        worker.result_ready.connect(self._on_analysis_result)
+        worker.failure.connect(self._on_analysis_failure)
+        self._analysis_worker = worker
+        self._set_analysis_running(True)
+        worker.start()
+
+    def _on_analysis_result(
+        self,
+        result: CachedTagRecommendations,
+        force_refresh: bool,
+    ) -> None:
+        self._analysis_worker = None
+        self._set_analysis_running(False)
         try:
-            self._update_progress(
-                "Refreshing local tag decisions" if force_refresh else "Requesting tag decisions",
-                25,
-            )
-            result = self.tag_suggester.recommend_tags_for_file(
-                self.file_path,
-                force_refresh=force_refresh,
-                cost_confirmed=cost_confirmed,
-            )
             self.explanation_text = (
                 "Suggestions are based on typed local System One decisions. "
                 "Review confidence before applying a tag."
@@ -1762,14 +1838,28 @@ class TagSuggestionDialog(QDialog):
                 )
                 if decision.rationale:
                     self.tag_explanations[tag_name] = decision.rationale
-            self.cache_label.setText(
-                "Refreshed local recommendations"
-                if force_refresh
-                else "Recommendations checked against persistent cache"
-            )
+            if result.served_from_cache:
+                cache_text = "Cache hit: loaded from persistent cache"
+            else:
+                cache_text = "Cache miss: computed fresh" + (
+                    " (force refresh)" if force_refresh else ""
+                )
+            self.cache_label.setText(cache_text)
             self.cache_label.setStyleSheet("color: green;")
-            self._update_progress("Ready", 100)
-        except CloudCostConfirmationRequiredError as exc:
+        except Exception as exc:
+            logger.exception(
+                "Tag analysis failed for file=%s force_refresh=%s",
+                self.file_path,
+                force_refresh,
+            )
+            self._show_analysis_error(exc)
+            return
+        self._update_progress("Ready", 100)
+
+    def _on_analysis_failure(self, exc: Exception, force_refresh: bool) -> None:
+        self._analysis_worker = None
+        self._set_analysis_running(False)
+        if isinstance(exc, CloudCostConfirmationRequiredError):
             dialog = CloudCostConfirmationDialog(exc.estimate, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.analyze_file(
@@ -1778,14 +1868,12 @@ class TagSuggestionDialog(QDialog):
                 )
             else:
                 self._update_progress("Cost confirmation cancelled", 0)
-        except Exception as e:
-            logger.exception(
-                "Tag analysis failed for file=%s force_refresh=%s",
-                self.file_path,
-                force_refresh,
-            )
-            self._update_progress("Error", 0)
-            QMessageBox.warning(self, "Error", f"Failed to analyze file: {str(e)}")
+            return
+        self._show_analysis_error(exc)
+
+    def _show_analysis_error(self, exc: Exception) -> None:
+        self._update_progress("Error", 0)
+        QMessageBox.warning(self, "Error", f"Failed to analyze file: {str(exc)}")
             
     def apply_tags(self):
         """Apply the selected tags to the file."""
