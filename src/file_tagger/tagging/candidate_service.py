@@ -1044,7 +1044,8 @@ def _display_tag(value: object) -> str | None:
 
 
 def _tag_key(value: str) -> str:
-    return unicodedata.normalize("NFKC", value).strip().casefold()
+    collapsed = " ".join(value.split())
+    return unicodedata.normalize("NFKC", collapsed).strip().casefold()
 
 
 def _existing_tag_spelling(values: Sequence[str]) -> dict[str, str]:

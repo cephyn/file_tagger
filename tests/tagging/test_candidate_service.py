@@ -885,6 +885,10 @@ def test_existing_tag_catalog_change_invalidates_cache() -> None:
     assert len(gateway.decision_calls) == 2
 
 
+def test_candidate_set_digest_collapses_internal_whitespace() -> None:
+    assert _candidate_set_digest(("Shadow   Dark",)) == _candidate_set_digest(("Shadow Dark",))
+
+
 def test_candidate_digest_preserves_bounded_order_and_refreshes_exact_spelling() -> None:
     search = FakeSearch(["Research", "invoice", "ignored"])
     gateway = FakeGateway([])
