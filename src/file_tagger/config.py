@@ -21,6 +21,7 @@ from .adapters.lmstudio.urls import (
     LEGACY_LM_STUDIO_BASE_URLS,
     validate_lmstudio_base_url,
 )
+from .provider_ids import AI_PROVIDERS
 
 
 def _get_app_paths() -> AppPaths:
@@ -182,9 +183,10 @@ class Config:
         provider = config.setdefault("ai_provider", "lmstudio")
         if provider == "ollama":
             config["ai_provider"] = "lmstudio"
-        elif provider not in ("lmstudio", "gemini"):
+        elif provider not in AI_PROVIDERS:
             config["ai_provider"] = "lmstudio"
         config.setdefault("gemini_api_key", None)
+        config.setdefault("openrouter_api_key", None)
         config.setdefault("lmstudio_base_url", DEFAULT_LM_STUDIO_BASE_URL)
         lmstudio_base_url = config["lmstudio_base_url"]
         if (
@@ -203,6 +205,7 @@ class Config:
             "system_message": DEFAULT_SYSTEM_MESSAGE,
             "ai_provider": "lmstudio",
             "gemini_api_key": None,
+            "openrouter_api_key": None,
             "lmstudio_base_url": DEFAULT_LM_STUDIO_BASE_URL,
             "lmstudio_api_token": None,
             "lmstudio_models": {},
@@ -291,7 +294,7 @@ class Config:
         self.save()
 
     def set_ai_provider(self, provider: str) -> bool:
-        if provider not in ("lmstudio", "gemini"):
+        if provider not in AI_PROVIDERS:
             return False
         self.config_data["ai_provider"] = provider
         self.save()
@@ -302,7 +305,7 @@ class Config:
         if provider == "ollama":
             self.config_data["ai_provider"] = "lmstudio"
             return "lmstudio"
-        return provider if provider in ("lmstudio", "gemini") else "lmstudio"
+        return provider if provider in AI_PROVIDERS else "lmstudio"
 
     def set_gemini_api_key(self, api_key: str) -> None:
         trimmed = api_key.strip()
@@ -320,6 +323,24 @@ class Config:
 
     def clear_gemini_api_key(self) -> None:
         self.config_data["gemini_api_key"] = None
+        self.save()
+
+    def set_openrouter_api_key(self, api_key: str) -> None:
+        trimmed = api_key.strip()
+        if not trimmed:
+            raise ValueError("OpenRouter API key cannot be blank.")
+        self.config_data["openrouter_api_key"] = trimmed
+        self.save()
+
+    def get_openrouter_api_key(self) -> str | None:
+        api_key = self.config_data.get("openrouter_api_key")
+        if not isinstance(api_key, str):
+            return None
+        trimmed = api_key.strip()
+        return trimmed or None
+
+    def clear_openrouter_api_key(self) -> None:
+        self.config_data["openrouter_api_key"] = None
         self.save()
 
     def get_lmstudio_base_url(self) -> str:

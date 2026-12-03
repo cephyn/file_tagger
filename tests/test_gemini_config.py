@@ -166,3 +166,34 @@ def test_clear_gemini_api_key_round_trips(tmp_path, monkeypatch) -> None:
     config.clear_gemini_api_key()
 
     assert Config("test-password").get_gemini_api_key() is None
+
+
+def test_openrouter_provider_is_accepted(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "openrouter-provider"))
+    config = Config("test-password")
+
+    assert config.set_ai_provider("openrouter") is True
+    assert config.get_ai_provider() == "openrouter"
+    assert Config("test-password").get_ai_provider() == "openrouter"
+
+
+def test_openrouter_key_round_trips_in_encrypted_config(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "openrouter-key"))
+    config = Config("test-password")
+
+    config.set_openrouter_api_key("sk-or-test-key")
+
+    assert Config("test-password").get_openrouter_api_key() == "sk-or-test-key"
+    assert b"sk-or-test-key" not in config.paths.config_file.read_bytes()
+
+
+def test_clear_openrouter_api_key_round_trips(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("FILE_TAGGER_DATA_DIR", str(tmp_path / "openrouter-clear"))
+    config = Config("test-password")
+    config.set_openrouter_api_key("sk-or-test-key")
+
+    config.clear_openrouter_api_key()
+
+    assert Config("test-password").get_openrouter_api_key() is None
