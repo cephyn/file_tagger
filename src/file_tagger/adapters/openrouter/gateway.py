@@ -31,6 +31,8 @@ OPENROUTER_BASE_URL = "https://openrouter.ai"
 OPENROUTER_GENERATION_MODEL = "openrouter/free"
 OPENROUTER_DECISION_MODEL = "perplexity/pplx-decider-v1.3"
 OPENROUTER_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-8b"
+# The model's native size is not published. Request a size the local vector tables support.
+OPENROUTER_EMBEDDING_DIMENSION = 768
 OPENROUTER_PROFILE_VERSION = "v1"
 # Conservative placeholders: OpenRouter does not publish these windows, and openrouter/free
 # routes each request to a model with an unknown window.
@@ -427,8 +429,12 @@ class OpenRouterGateway:
         return vectors
 
     async def probe_embedding_dimension(self) -> int:
-        (vector,) = await self.embed(OPENROUTER_EMBEDDING_MODEL, "dimension probe")
-        return len(vector)
+        await self.embed(
+            OPENROUTER_EMBEDDING_MODEL,
+            "dimension probe",
+            dimensions=OPENROUTER_EMBEDDING_DIMENSION,
+        )
+        return OPENROUTER_EMBEDDING_DIMENSION
 
     async def system_one(
         self,

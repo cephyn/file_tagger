@@ -134,10 +134,9 @@ def test_ready_report_publishes_three_role_profiles() -> None:
     assert selected_embedding.dimensions == 768
 
 
-@pytest.mark.parametrize("dimensions", [1024, 4096])
-def test_probed_embedding_dimension_outside_legacy_allowlist_is_pinned(dimensions: int) -> None:
+def test_successful_embedding_probe_pins_768_dimensions() -> None:
     report = asyncio.run(
-        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=dimensions), "test-key").check(
+        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=768), "test-key").check(
             SELECTED
         )
     )
@@ -147,7 +146,32 @@ def test_probed_embedding_dimension_outside_legacy_allowlist_is_pinned(dimension
     assert report.errors == ()
     selected_embedding = report.selected_profile("embedding")
     assert selected_embedding is not None
-    assert selected_embedding.dimensions == dimensions
+    assert selected_embedding.dimensions == 768
+
+
+def test_embedding_length_mismatch_blocks_embedding_role() -> None:
+    gateway = FakeOpenRouterGateway(
+        probe_error=OpenRouterUnavailableError(
+            "OpenRouter embedding length does not match requested dimension 768."
+        ),
+    )
+
+    report = asyncio.run(OpenRouterReadinessService(gateway, "test-key").check(SELECTED))
+
+    assert report.ready is False
+    assert report.blocked_model_roles == ("embedding",)
+    assert report.selected_profile("embedding") is None
+    assert "requested dimension 768" in " ".join(report.errors)
+
+
+def test_pinned_embedding_dimension_outside_fixed_tables_is_not_selected() -> None:
+    report = asyncio.run(
+        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=1024), "test-key").check(
+            SELECTED
+        )
+    )
+
+    assert report.selected_profile("embedding") is None
 
 
 @pytest.mark.parametrize("dimensions", [0, -1])

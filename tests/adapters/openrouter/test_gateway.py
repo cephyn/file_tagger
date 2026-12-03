@@ -513,17 +513,29 @@ def test_embed_sends_requested_dimensions() -> None:
     assert json.loads(requests[0].content)["dimensions"] == 2
 
 
-def test_probe_embedding_dimension_returns_vector_length() -> None:
+def test_probe_embedding_dimension_requests_and_returns_768() -> None:
     handler, requests = _scripted(
-        [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0] * 1024}]})]
+        [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0] * 768}]})]
     )
 
     dimension = asyncio.run(_gateway(handler).probe_embedding_dimension())
 
-    assert dimension == 1024
+    assert dimension == 768
     body = json.loads(requests[0].content)
-    assert body["model"] == OPENROUTER_EMBEDDING_MODEL
-    assert body["input"] == ["dimension probe"]
+    assert body == {
+        "model": OPENROUTER_EMBEDDING_MODEL,
+        "input": ["dimension probe"],
+        "dimensions": 768,
+    }
+
+
+def test_probe_embedding_dimension_rejects_vector_length_other_than_768() -> None:
+    handler, _ = _scripted(
+        [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0] * 1024}]})]
+    )
+
+    with pytest.raises(OpenRouterUnavailableError, match="requested dimension 768"):
+        asyncio.run(_gateway(handler).probe_embedding_dimension())
 
 
 def test_embed_rejects_dimension_mismatch_with_sanitized_message() -> None:

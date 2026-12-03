@@ -32,7 +32,7 @@ One adapter at `src/file_tagger/adapters/openrouter/gateway.py`, mirroring the G
 
 **Decisions (`system_one`).** `POST https://openrouter.ai/api/alpha/decisions` with `model: "perplexity/pplx-decider-v1.3"`, `state`, and `questions` keyed by ID. Each question carries `type` (`noul`, `choice`, `score`, or `box`), `instructions`, and `criteria`. The response `answers` object is keyed by question ID. The tagging contract uses the same `accept`, `reject`, and `review` choices as Gemini's `system_one`. A missing, refused, or malformed answer fails closed: the file is routed to review and never silently accepted.
 
-**Embeddings.** `POST https://openrouter.ai/api/v1/embeddings` with `model: "nvidia/nemotron-3.5-embed-8b"` and `input`. The dimension is not published. On first use the adapter embeds a probe string, reads the returned vector length, and pins it in the embedding profile. A later mismatch between the pinned size and a response is an error, and a change to the pinned size triggers reindex.
+**Embeddings.** `POST https://openrouter.ai/api/v1/embeddings` with `model: "nvidia/nemotron-3.5-embed-8b"` and `input`. The dimension is not published. On first use the adapter embeds a probe string with `dimensions: 768`, checks that the returned vector length is 768, and pins 768 in the embedding profile. A length mismatch is an error that blocks the embedding role. A later mismatch between the pinned size and a response is an error, and a change to the pinned size triggers reindex.
 
 **Profile identity.** The chat profile digest is `sha256("openrouter|openrouter/free|<profile>")`, the same synthetic approach as Gemini. Per-request routing does not change it. The routed model reported in each response is logged for diagnostics only.
 

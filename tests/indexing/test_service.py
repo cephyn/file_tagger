@@ -435,20 +435,8 @@ def _constructor_profile(dimensions: int) -> ModelProfile:
     )
 
 
-@pytest.mark.parametrize("dimensions", [1024, 4096])
-def test_openrouter_indexing_accepts_probed_dimension_outside_fixed_tables(dimensions: int) -> None:
-    IndexingService(
-        None,
-        extractor=None,
-        embedding_gateway=FixedGateway(),
-        embedding_profile=_constructor_profile(dimensions),
-        recover_on_startup=False,
-        cloud_provider="openrouter",
-    )
-
-
-@pytest.mark.parametrize("provider", ["ollama", "lmstudio", "gemini"])
-def test_fixed_table_providers_still_reject_dimensions_outside_256_512_768(provider: str) -> None:
+@pytest.mark.parametrize("provider", ["ollama", "lmstudio", "gemini", "openrouter"])
+def test_providers_still_reject_dimensions_outside_256_512_768(provider: str) -> None:
     with pytest.raises(ValueError, match="256, 512, or 768"):
         IndexingService(
             None,
