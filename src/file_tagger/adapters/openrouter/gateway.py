@@ -29,16 +29,17 @@ logger = logging.getLogger(__name__)
 
 OPENROUTER_BASE_URL = "https://openrouter.ai"
 OPENROUTER_GENERATION_MODEL = "openrouter/free"
-OPENROUTER_DECISION_MODEL = "perplexity/pplx-decider-v1.3"
-OPENROUTER_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-8b"
+OPENROUTER_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
+OPENROUTER_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-8b:free"
 # The model's native size is not published. Request a size the local vector tables support.
 OPENROUTER_EMBEDDING_DIMENSION = 768
 OPENROUTER_PROFILE_VERSION = "v1"
-# Conservative placeholders: OpenRouter does not publish these windows, and openrouter/free
-# routes each request to a model with an unknown window.
+# Generation and decision windows are conservative: openrouter/free and the decider route to
+# models with windows OpenRouter does not publish per model. The embedding window is the
+# catalog value for nvidia/nemotron-3.5-embed-8b:free.
 OPENROUTER_GENERATION_CONTEXT_LENGTH = 32_768
 OPENROUTER_DECISION_CONTEXT_LENGTH = 32_768
-OPENROUTER_EMBEDDING_CONTEXT_LENGTH = 2_048
+OPENROUTER_EMBEDDING_CONTEXT_LENGTH = 32_768
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 ModelRole = Literal["embedding", "decision", "generation"]
 
@@ -278,10 +279,6 @@ def _parse_decision_answers(
             )
         probabilities = _choice_probabilities(answer.get("probabilities"))
         confidence = _probability(answer.get("confidence"), "confidence")
-        if not math.isclose(confidence, probabilities[choice], rel_tol=0.0, abs_tol=1e-6):
-            raise OpenRouterDecisionError(
-                "OpenRouter decision confidence must match the selected probability."
-            )
         normalized[question_id] = {
             "type": "choice",
             "choice": choice,
@@ -448,7 +445,7 @@ class OpenRouterGateway:
     ) -> Mapping[str, Any]:
         if model != OPENROUTER_DECISION_MODEL:
             raise ModelIncompatibleError(
-                "OpenRouter decision operations require perplexity/pplx-decider-v1.3."
+                f"OpenRouter decision operations require {OPENROUTER_DECISION_MODEL}."
             )
         shared_input = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
         body = {"model": model, "state": shared_input, "questions": dict(questions)}

@@ -184,9 +184,9 @@ blocks every OpenRouter role.
 OpenRouter uses these fixed model IDs:
 
 ```text
-openrouter/free                    generation (chat)
-perplexity/pplx-decider-v1.3       tag decisions
-nvidia/nemotron-3.5-embed-8b       embeddings
+openrouter/free                       generation (chat)
+perplexity/pplx-decider-v1.3:free     tag decisions
+nvidia/nemotron-3.5-embed-8b:free     embeddings
 ```
 
 The embedding model is requested at 768 dimensions, the only size the local

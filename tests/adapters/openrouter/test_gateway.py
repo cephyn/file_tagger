@@ -697,18 +697,29 @@ def test_system_one_rejects_unknown_and_extra_answer_ids() -> None:
         _decide(_gateway(handler))
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        {**ACCEPT_ANSWER, "confidence": 0.5},
-        {**ACCEPT_ANSWER, "probabilities": {"accept": 0.5, "reject": 0.1, "review": 0.1}},
-    ],
-)
-def test_system_one_rejects_inconsistent_probabilities(answer: dict[str, object]) -> None:
+def test_system_one_rejects_probabilities_that_do_not_sum_to_one() -> None:
+    answer = {**ACCEPT_ANSWER, "probabilities": {"accept": 0.5, "reject": 0.1, "review": 0.1}}
     handler, _ = _scripted([_decision_response({"candidate_000": answer})])
 
-    with pytest.raises(OpenRouterDecisionError):
+    with pytest.raises(OpenRouterDecisionError, match="sum to one"):
         _decide(_gateway(handler))
+
+
+def test_system_one_keeps_returned_confidence_independent_of_probabilities() -> None:
+    # Live perplexity/pplx-decider-v1.3:free answers report confidence separately from the
+    # selected choice's probability, so the two must not be cross-checked.
+    answer = {
+        "type": "choice",
+        "choice": "reject",
+        "probabilities": {"accept": 0.07, "review": 0.33, "reject": 0.6},
+        "confidence": 0.4,
+    }
+    handler, _ = _scripted([_decision_response({"candidate_000": answer})])
+
+    parsed = _decide(_gateway(handler))
+
+    assert parsed["answers"]["candidate_000"]["choice"] == "reject"
+    assert parsed["answers"]["candidate_000"]["confidence"] == 0.4
 
 
 def test_readiness_validates_key_with_authenticated_call() -> None:
