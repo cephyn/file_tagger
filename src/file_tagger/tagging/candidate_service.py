@@ -223,9 +223,11 @@ async def recommend_tags_async(
     selected_embedding_gateway = embedding_gateway or selected_gateway
     document_state_digest = hashlib.sha256(document_state.encode("utf-8")).hexdigest()
     try:
-        gemini_tag_analysis = (
-            candidate_model.strip() == GEMINI_GENERATION_MODEL
-            or decision_model.strip() == GEMINI_DECISION_MODEL
+        cloud_tag_provider = _cloud_tag_analysis_provider(
+            candidate_model=candidate_model,
+            decision_model=decision_model,
+            candidate_gateway=selected_gateway,
+            decision_gateway=selected_decision_gateway,
         )
         lmstudio_generation_role_batch = (
             candidate_model.strip() != GEMINI_GENERATION_MODEL
@@ -260,7 +262,7 @@ async def recommend_tags_async(
             )
         )
         resolved_query_embedding = query_embedding
-        if gemini_tag_analysis:
+        if cloud_tag_provider is not None:
             preflight_existing = _semantic_existing_tags(
                 search,
                 document_state,
@@ -308,7 +310,7 @@ async def recommend_tags_async(
                 estimate = estimate_cloud_cost(
                     (),
                     document_state,
-                    provider="gemini",
+                    provider=cloud_tag_provider,
                 )
                 raise CloudCostConfirmationRequiredError(estimate)
 
@@ -588,6 +590,25 @@ class CandidateService:
             extraction_version=extraction_version,
             **defaults,
         )
+
+
+def _cloud_tag_analysis_provider(
+    *,
+    candidate_model: str,
+    decision_model: str,
+    candidate_gateway: Any,
+    decision_gateway: Any,
+) -> str | None:
+    if (
+        candidate_model.strip() == GEMINI_GENERATION_MODEL
+        or decision_model.strip() == GEMINI_DECISION_MODEL
+    ):
+        return "gemini"
+    for gateway in (candidate_gateway, decision_gateway):
+        provider = getattr(gateway, "provider", None)
+        if provider in CLOUD_PROVIDERS:
+            return provider
+    return None
 
 
 async def _model_digest(

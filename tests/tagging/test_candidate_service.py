@@ -14,6 +14,11 @@ import httpx
 import pytest
 from sqlalchemy import event, inspect, select, text
 
+from file_tagger.adapters.openrouter.gateway import (
+    OPENROUTER_DECISION_MODEL,
+    OPENROUTER_EMBEDDING_MODEL,
+    OPENROUTER_GENERATION_MODEL,
+)
 from file_tagger.domain.contracts import GeminiReadiness, ModelProfile, TagDecision
 from file_tagger.domain.errors import (
     EmbeddingContextRejectedError,
@@ -3193,6 +3198,68 @@ def test_gemini_tag_analysis_requires_confirmation_after_embedding_before_chat()
         )
 
     assert exc_info.value.estimate.provider == "gemini"
+    assert embedding_gateway.embed_calls == 0
+    assert candidate_gateway.chat_calls == []
+    assert candidate_gateway.decision_calls == []
+
+
+def test_openrouter_single_file_tag_analysis_requires_confirmation() -> None:
+    class CountingEmbeddingGateway:
+        provider = "openrouter"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+
+        async def model_profile(self, role: str, model: str) -> ModelProfile:
+            return ModelProfile(
+                role="embedding",
+                model=model,
+                digest="embedding-digest",
+                context_length=32_768,
+                dimensions=768,
+                capabilities=("embedding",),
+            )
+
+        async def embed(
+            self,
+            model: str,
+            text: str,
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            del model, text, kwargs
+            self.embed_calls += 1
+            return (tuple(0.0 for _ in range(768)),)
+
+    candidate_gateway = FakeGateway(["research"])
+    candidate_gateway.provider = "openrouter"
+    embedding_gateway = CountingEmbeddingGateway()
+    profile = ModelProfile(
+        role="embedding",
+        model=OPENROUTER_EMBEDDING_MODEL,
+        digest="sha256:openrouter",
+        context_length=32_768,
+        dimensions=768,
+    )
+
+    with pytest.raises(CloudCostConfirmationRequiredError) as exc_info:
+        asyncio.run(
+            recommend_tags_async(
+                "document state",
+                file_hash="openrouter-single-file",
+                extraction_version="tag-v1",
+                search=FakeSearch([]),
+                candidate_model=OPENROUTER_GENERATION_MODEL,
+                decision_model=OPENROUTER_DECISION_MODEL,
+                gateway=candidate_gateway,
+                decision_gateway=candidate_gateway,
+                embedding_gateway=embedding_gateway,
+                embedding_profile=profile,
+                cost_confirmed=False,
+            )
+        )
+
+    assert exc_info.value.estimate.provider == "openrouter"
+    assert exc_info.value.estimate.estimated_usd_expected == 0
     assert embedding_gateway.embed_calls == 0
     assert candidate_gateway.chat_calls == []
     assert candidate_gateway.decision_calls == []
