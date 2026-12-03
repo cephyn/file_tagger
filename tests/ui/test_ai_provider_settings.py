@@ -5,7 +5,11 @@ from PySide6.QtWidgets import QMessageBox, QLineEdit
 
 from file_tagger.adapters.lmstudio.gateway import LMStudioGateway
 from file_tagger.adapters.lmstudio.models import LMStudioModel
-from file_tagger.domain.contracts import GeminiReadiness, LMStudioReadiness
+from file_tagger.domain.contracts import (
+    GeminiReadiness,
+    LMStudioReadiness,
+    OpenRouterReadiness,
+)
 from file_tagger.domain.readiness import (
     LocalModelChoice,
     ReadinessReport,
@@ -75,6 +79,7 @@ class Config:
         "embedding": "embedding-key",
     }
     gemini_api_key = None
+    openrouter_api_key = None
 
     def get_ai_provider(self) -> str:
         return self.provider
@@ -110,16 +115,27 @@ class Config:
     def clear_gemini_api_key(self) -> None:
         self.gemini_api_key = None
 
+    def get_openrouter_api_key(self) -> str | None:
+        return self.openrouter_api_key
+
+    def set_openrouter_api_key(self, key: str | None) -> None:
+        if not key:
+            raise ValueError("OpenRouter API key must not be blank.")
+        self.openrouter_api_key = key
+
+    def clear_openrouter_api_key(self) -> None:
+        self.openrouter_api_key = None
+
 
 def test_provider_selector_and_role_labels(qtbot) -> None:
     dialog = AIProviderSettingsDialog(lmstudio_report())
     qtbot.addWidget(dialog)
 
-    assert dialog.provider_selector.count() == 2
+    assert dialog.provider_selector.count() == 3
     assert {
         dialog.provider_selector.itemText(index)
         for index in range(dialog.provider_selector.count())
-    } == {"LM Studio", "Gemini"}
+    } == {"LM Studio", "Gemini", "OpenRouter"}
     assert dialog.provider_selector.currentText() == "LM Studio"
     assert set(dialog.model_selectors) == {"generation", "decision", "embedding"}
     assert dialog.model_selectors["generation"].objectName() == "inference_selector"
@@ -691,7 +707,7 @@ def test_accepting_provider_switch_preserves_transition_order(qtbot) -> None:
     assert [kind for kind, _value in applied] == ["provider"]
     assert applied[0][1]["provider"] == "gemini"
     assert applied[0][1]["gemini_api_key"] == "fresh-gemini-key"
-    assert dialog.provider_selector.count() == 2
+    assert dialog.provider_selector.count() == 3
 
 
 def test_cancel_restores_models_before_restarting_provider_readiness(
@@ -1643,3 +1659,95 @@ def test_failed_accept_pending_refresh_cancels_and_rolls_back(
     assert dialog._runtime_draft_snapshot is None
     assert dialog.isVisible()
     assert model_applies[-1] == config.lmstudio_models
+
+
+def openrouter_report(*, ready: bool) -> ReadinessReport:
+    error = () if ready else ("OpenRouter API key is not configured.",)
+    return ReadinessReport(
+        ready=ready,
+        provider="openrouter",
+        errors=error,
+        openrouter=OpenRouterReadiness(
+            available=ready,
+            key_configured=ready,
+            missing_key=not ready,
+            errors=error,
+        ),
+    )
+
+
+def test_openrouter_provider_selection_persists_on_accept(qtbot) -> None:
+    config = Config()
+    applied: list[dict[str, object]] = []
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: applied.append(
+            {"provider": provider, **settings}
+        ),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.provider_selector.setCurrentText("OpenRouter")
+
+    assert dialog.accept()
+    assert applied[-1]["provider"] == "openrouter"
+    assert config.provider == "openrouter"
+
+
+def test_openrouter_key_saves_through_config_without_echo(qtbot) -> None:
+    config = Config()
+    applied: list[dict[str, object]] = []
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: applied.append(
+            {"provider": provider, **settings}
+        ),
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("OpenRouter")
+    dialog.openrouter_api_key.setText("  sk-or-draft-key  ")
+
+    assert dialog.openrouter_api_key.echoMode() == QLineEdit.EchoMode.Password
+    assert dialog.accept()
+    assert applied[-1]["persist"] is False
+    assert applied[-1]["openrouter_api_key"] == "sk-or-draft-key"
+    assert config.openrouter_api_key == "sk-or-draft-key"
+    assert dialog.openrouter_key_status.text() == "Configured"
+
+
+def test_openrouter_clear_action_clears_saved_key(qtbot) -> None:
+    config = Config()
+    config.openrouter_api_key = "stored-openrouter-key"
+    dialog = AIProviderSettingsDialog(
+        lmstudio_report(),
+        config=config,
+        provider_applier=lambda provider, **settings: None,
+    )
+    qtbot.addWidget(dialog)
+    dialog.provider_selector.setCurrentText("OpenRouter")
+
+    dialog.clear_openrouter_key_button.click()
+
+    assert dialog.openrouter_key_status.text() == "Not configured"
+    assert dialog.accept()
+    assert config.openrouter_api_key is None
+
+
+def test_openrouter_readiness_shows_ready_and_blocked_states(qtbot) -> None:
+    dialog = AIProviderSettingsDialog(openrouter_report(ready=True))
+    qtbot.addWidget(dialog)
+
+    assert dialog.provider_selector.currentText() == "OpenRouter"
+    assert dialog.openrouter_readiness_status.text() == "Ready"
+
+    dialog.set_report(openrouter_report(ready=False))
+
+    assert dialog.openrouter_readiness_status.text() == "Not ready"
+    assert dialog.openrouter_key_status.text() == "Not configured"
+    assert (
+        dialog.openrouter_readiness_detail.text()
+        == "OpenRouter API key is not configured."
+    )
+

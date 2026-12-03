@@ -38,11 +38,17 @@ from ..domain.readiness import (
 
 
 NO_COMPATIBLE_MODEL = "No compatible installed model"
+_PROVIDER_LABELS = {
+    "lmstudio": "LM Studio",
+    "gemini": "Gemini",
+    "openrouter": "OpenRouter",
+}
+_PROVIDER_IDS = {label: provider for provider, label in _PROVIDER_LABELS.items()}
 logger = logging.getLogger(__name__)
 
 
 class AIProviderSettingsDialog(QDialog):
-    """Provider settings and readiness controls for LM Studio and Gemini."""
+    """Provider settings and readiness controls for LM Studio, Gemini, and OpenRouter."""
 
     def __init__(
         self,
@@ -90,6 +96,9 @@ class AIProviderSettingsDialog(QDialog):
         self._clear_gemini_key = False
         self._lmstudio_report: ReadinessReport | None = None
         self._gemini_report: ReadinessReport | None = None
+        self._openrouter_report: ReadinessReport | None = None
+        self._clear_openrouter_key = False
+        self._openrouter_draft_applied = False
         self._runtime_draft_snapshot: dict[str, Any] | None = None
         self._lmstudio_draft_models: dict[str, str | None] | None = None
         self._build_ui()
@@ -114,7 +123,7 @@ class AIProviderSettingsDialog(QDialog):
         provider_layout = QFormLayout(provider_group)
         self.provider_selector = QComboBox()
         self.provider_selector.setObjectName("provider_selector")
-        self.provider_selector.addItems(("LM Studio", "Gemini"))
+        self.provider_selector.addItems(("LM Studio", "Gemini", "OpenRouter"))
         provider_layout.addRow("Provider:", self.provider_selector)
         layout.addWidget(provider_group)
 
@@ -205,6 +214,35 @@ class AIProviderSettingsDialog(QDialog):
         self.gemini_model_labels: dict[str, QLabel] = {}
         layout.addWidget(self.gemini_group)
 
+        self.openrouter_group = QGroupBox("OpenRouter")
+        self.openrouter_group.setObjectName("openrouter_group")
+        openrouter_layout = QFormLayout(self.openrouter_group)
+        self.openrouter_api_key = QLineEdit()
+        self.openrouter_api_key.setObjectName("openrouter_api_key")
+        self.openrouter_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.openrouter_api_key.setPlaceholderText(
+            "Leave blank to keep the existing key"
+        )
+        openrouter_layout.addRow("API key:", self.openrouter_api_key)
+        self.openrouter_key_status = QLabel()
+        self.openrouter_key_status.setObjectName("openrouter_key_status")
+        openrouter_layout.addRow("Key status:", self.openrouter_key_status)
+        self.clear_openrouter_key_button = QPushButton("Clear OpenRouter Key")
+        self.clear_openrouter_key_button.setObjectName("clear_openrouter_key")
+        openrouter_layout.addRow("", self.clear_openrouter_key_button)
+        self.openrouter_readiness_status = QLabel()
+        self.openrouter_readiness_status.setObjectName(
+            "openrouter_readiness_status"
+        )
+        openrouter_layout.addRow("Readiness:", self.openrouter_readiness_status)
+        self.openrouter_readiness_detail = QLabel()
+        self.openrouter_readiness_detail.setObjectName(
+            "openrouter_readiness_detail"
+        )
+        self.openrouter_readiness_detail.setWordWrap(True)
+        openrouter_layout.addRow("Details:", self.openrouter_readiness_detail)
+        layout.addWidget(self.openrouter_group)
+
         self.instructions = QLabel()
         self.instructions.setObjectName("instructions")
         self.instructions.setWordWrap(True)
@@ -252,6 +290,12 @@ class AIProviderSettingsDialog(QDialog):
         self.clear_gemini_key_button.clicked.connect(
             self._clear_gemini_key_action
         )
+        self.openrouter_api_key.textChanged.connect(
+            self._openrouter_key_changed
+        )
+        self.clear_openrouter_key_button.clicked.connect(
+            self._clear_openrouter_key_action
+        )
         self.refresh_button.clicked.connect(self.refresh)
         self.cancel_button.clicked.connect(self.reject)
         self.ok_button.clicked.connect(self.accept)
@@ -262,13 +306,13 @@ class AIProviderSettingsDialog(QDialog):
             if callable(get_provider):
                 try:
                     provider = get_provider()
-                    if provider in ("lmstudio", "gemini"):
+                    if provider in _PROVIDER_LABELS:
                         return provider
                 except Exception:
                     pass
         return (
-            "gemini"
-            if self._report.provider == "gemini"
+            self._report.provider
+            if self._report.provider in ("gemini", "openrouter")
             else "lmstudio"
         )
 
@@ -285,10 +329,12 @@ class AIProviderSettingsDialog(QDialog):
             and getattr(report, "gemini", None) is not None
         ):
             self._gemini_report = report
+        if provider == "openrouter":
+            self._openrouter_report = report
 
         if getattr(self, "_initial_dialog_setup", False):
             initial_provider = self._get_initial_provider()
-            text = "Gemini" if initial_provider == "gemini" else "LM Studio"
+            text = _PROVIDER_LABELS.get(initial_provider, "LM Studio")
             index = self.provider_selector.findText(text)
             if index >= 0:
                 self.provider_selector.setCurrentIndex(index)
@@ -464,6 +510,7 @@ class AIProviderSettingsDialog(QDialog):
             )
 
         self._update_gemini_status()
+        self._update_openrouter_status()
         self.hardware_summary.setText("")
         self.installed_models.setText(
             "\n".join(
@@ -504,21 +551,46 @@ class AIProviderSettingsDialog(QDialog):
             self.gemini_readiness_status.setText("Not ready")
             self.gemini_readiness_detail.setText("")
 
+    def _update_openrouter_status(self) -> None:
+        openrouter_report = (
+            self._openrouter_report
+            if self._openrouter_report is not None
+            else self._report
+        )
+        openrouter = getattr(openrouter_report, "openrouter", None)
+        if openrouter is not None:
+            self.openrouter_key_status.setText(
+                "Configured"
+                if (openrouter.key_configured or openrouter.api_key_configured)
+                else "Not configured"
+            )
+            self.openrouter_readiness_status.setText(
+                "Ready" if openrouter.ready else "Not ready"
+            )
+            self.openrouter_readiness_detail.setText(
+                "\n".join(openrouter.errors or ())
+            )
+        else:
+            self.openrouter_key_status.setText("Not configured")
+            self.openrouter_readiness_status.setText("Not ready")
+            self.openrouter_readiness_detail.setText("")
+
     def _provider_changed(self, provider: str) -> None:
         lmstudio = provider == "LM Studio"
         self.lmstudio_group.setVisible(lmstudio)
-        self.gemini_group.setVisible(not lmstudio)
+        self.gemini_group.setVisible(provider == "Gemini")
+        self.openrouter_group.setVisible(provider == "OpenRouter")
         if (
             not lmstudio
-            and self._refresh_origin_provider == "LM Studio"
+            and self._refresh_origin_provider in ("LM Studio", "OpenRouter")
             and self._refreshing
         ):
             self.cancel_pending_refresh()
             self._rollback_runtime_draft()
-            self.provider_selector.setCurrentText("Gemini")
+            self.provider_selector.setCurrentText(provider)
         if (
             lmstudio
-            and self._refresh_origin_provider == "Gemini"
+            and self._refresh_origin_provider in ("Gemini", "OpenRouter")
             and self._refreshing
         ):
             self.cancel_pending_refresh()
@@ -545,11 +617,21 @@ class AIProviderSettingsDialog(QDialog):
             self._clear_gemini_key = False
             self.gemini_key_status.setText("Configured")
 
+    def _clear_openrouter_key_action(self) -> None:
+        self._clear_openrouter_key = True
+        self.openrouter_api_key.clear()
+        self.openrouter_key_status.setText("Not configured")
+
+    def _openrouter_key_changed(self, key: str) -> None:
+        if key.strip():
+            self._clear_openrouter_key = False
+            self.openrouter_key_status.setText("Configured")
+
     def _update_save_state(self) -> None:
         if self._refreshing:
             self.ok_button.setEnabled(False)
             return
-        if self.provider_selector.currentText() == "Gemini":
+        if self.provider_selector.currentText() in ("Gemini", "OpenRouter"):
             self.ok_button.setEnabled(True)
             return
         base_url = self.lmstudio_base_url.text()
@@ -712,6 +794,7 @@ class AIProviderSettingsDialog(QDialog):
 
         token: str | None = None
         gemini_key: str | None = None
+        openrouter_key: str | None = None
         lmstudio_models: dict[str, str | None] = {}
         if self._config is not None:
             get_token = getattr(self._config, "get_lmstudio_api_token", None)
@@ -728,6 +811,17 @@ class AIProviderSettingsDialog(QDialog):
                     gemini_key = stored if isinstance(stored, str) else None
                 except Exception:
                     gemini_key = None
+            get_openrouter_key = getattr(
+                self._config,
+                "get_openrouter_api_key",
+                None,
+            )
+            if callable(get_openrouter_key):
+                try:
+                    stored = get_openrouter_key()
+                    openrouter_key = stored if isinstance(stored, str) else None
+                except Exception:
+                    openrouter_key = None
             get_models = getattr(self._config, "get_lmstudio_models", None)
             if callable(get_models):
                 try:
@@ -770,6 +864,7 @@ class AIProviderSettingsDialog(QDialog):
             "lmstudio_base_url": base_url,
             "lmstudio_api_token": token,
             "gemini_api_key": gemini_key,
+            "openrouter_api_key": openrouter_key,
             "lmstudio_models": lmstudio_models,
         }
         return snapshot
@@ -829,6 +924,7 @@ class AIProviderSettingsDialog(QDialog):
 
         token = snapshot["lmstudio_api_token"]
         key = snapshot["gemini_api_key"]
+        openrouter_key = snapshot["openrouter_api_key"]
         models = snapshot.get("lmstudio_models")
         if callable(self._model_selection_applier):
             try:
@@ -840,6 +936,13 @@ class AIProviderSettingsDialog(QDialog):
             except Exception:
                 pass
 
+        openrouter_kwargs: dict[str, Any] = {}
+        if snapshot["provider"] == "openrouter" or self._openrouter_draft_applied:
+            openrouter_kwargs = {
+                "openrouter_api_key": openrouter_key,
+                "clear_openrouter_key": openrouter_key is None,
+            }
+        self._openrouter_draft_applied = False
         if callable(self._provider_applier):
             try:
                 result = self._provider_applier(
@@ -850,6 +953,7 @@ class AIProviderSettingsDialog(QDialog):
                     persist=False,
                     clear_lmstudio_token=token is None,
                     clear_gemini_key=key is None,
+                    **openrouter_kwargs,
                 )
                 self._observe_background_result(
                     result,
@@ -862,7 +966,7 @@ class AIProviderSettingsDialog(QDialog):
             self._restore_model_selection_ui(models)
 
         self.provider_selector.setCurrentText(
-            "Gemini" if snapshot["provider"] == "gemini" else "LM Studio"
+            _PROVIDER_LABELS.get(snapshot["provider"], "LM Studio")
         )
         self.lmstudio_base_url.setText(snapshot["lmstudio_base_url"])
         self.lmstudio_api_token.clear()
@@ -875,7 +979,13 @@ class AIProviderSettingsDialog(QDialog):
         self.gemini_key_status.setText(
             "Configured" if key else "Not configured"
         )
+        self.openrouter_api_key.clear()
+        self._clear_openrouter_key = False
+        self.openrouter_key_status.setText(
+            "Configured" if openrouter_key else "Not configured"
+        )
         self._update_gemini_status()
+        self._update_openrouter_status()
 
     def _restore_persisted_snapshot(self, snapshot: dict[str, Any]) -> None:
         if self._config is None:
@@ -926,6 +1036,30 @@ class AIProviderSettingsDialog(QDialog):
                 except Exception:
                     pass
 
+        openrouter_key = snapshot.get("openrouter_api_key")
+        if openrouter_key is None:
+            clear_openrouter_key = getattr(
+                self._config,
+                "clear_openrouter_api_key",
+                None,
+            )
+            if callable(clear_openrouter_key):
+                try:
+                    clear_openrouter_key()
+                except Exception:
+                    pass
+        else:
+            set_openrouter_key = getattr(
+                self._config,
+                "set_openrouter_api_key",
+                None,
+            )
+            if callable(set_openrouter_key):
+                try:
+                    set_openrouter_key(openrouter_key)
+                except Exception:
+                    pass
+
     def cancel_pending_refresh(self) -> None:
         origin = self._refresh_origin_provider
         self._refresh_generation += 1
@@ -946,6 +1080,8 @@ class AIProviderSettingsDialog(QDialog):
                 self._apply_lmstudio_report(report)
         elif origin == "Gemini":
             self._update_gemini_status()
+        elif origin == "OpenRouter":
+            self._update_openrouter_status()
 
     def reject(self) -> None:
         if self._runtime_draft_snapshot is None:
@@ -965,18 +1101,16 @@ class AIProviderSettingsDialog(QDialog):
         if self._refreshing:
             return
 
-        lmstudio_refresh = (
-            self.provider_selector.currentText() == "LM Studio"
-        )
+        selected_provider = self.provider_selector.currentText()
+        lmstudio_refresh = selected_provider == "LM Studio"
+        openrouter_refresh = selected_provider == "OpenRouter"
         if self._runtime_draft_snapshot is None:
             self._runtime_draft_snapshot = self._capture_runtime_snapshot()
         if lmstudio_refresh:
             self._lmstudio_draft_models = self.selected_models()
         self._refresh_generation += 1
         generation = self._refresh_generation
-        self._refresh_origin_provider = (
-            "LM Studio" if lmstudio_refresh else "Gemini"
-        )
+        self._refresh_origin_provider = selected_provider
         self._refresh_future = None
         self._refresh_future_generation = 0
         while True:
@@ -1033,6 +1167,23 @@ class AIProviderSettingsDialog(QDialog):
                         ),
                         persist=False,
                         clear_lmstudio_token=self._clear_lmstudio_token,
+                    )
+                elif openrouter_refresh:
+                    key = self.openrouter_api_key.text()
+                    self._openrouter_draft_applied = True
+                    applier_result = self._provider_applier(
+                        "openrouter",
+                        openrouter_api_key=(
+                            None
+                            if self._clear_openrouter_key
+                            else (
+                                key.strip()
+                                if key.strip()
+                                else None
+                            )
+                        ),
+                        persist=False,
+                        clear_openrouter_key=self._clear_openrouter_key,
                     )
                 else:
                     key = self.gemini_api_key.text()
@@ -1187,6 +1338,11 @@ class AIProviderSettingsDialog(QDialog):
                 self.lmstudio_refresh_progress.show()
                 for selector in self.model_selectors.values():
                     selector.setEnabled(False)
+            elif self._refresh_origin_provider == "OpenRouter":
+                self.openrouter_readiness_status.setText("Checking OpenRouter...")
+                self.openrouter_readiness_detail.setText(
+                    "Checking API key and OpenRouter readiness..."
+                )
             else:
                 self.gemini_readiness_status.setText("Checking Gemini...")
                 self.gemini_readiness_detail.setText(
@@ -1228,6 +1384,24 @@ class AIProviderSettingsDialog(QDialog):
             except queue.Empty:
                 break
         self._set_refreshing(False)
+
+        if origin == "OpenRouter":
+            if isinstance(report, ReadinessReport):
+                self._apply_openrouter_report(report)
+                return
+
+            if error is not None:
+                failure = str(error) or error.__class__.__name__
+            else:
+                failure = getattr(
+                    self._refresh_provider,
+                    "unavailable_reason",
+                    "The readiness refresh completed without a result.",
+                )
+                failure = str(failure)
+            if self.provider_selector.currentText() == "OpenRouter":
+                self._show_openrouter_refresh_failure(failure)
+            return
 
         if origin == "Gemini":
             if isinstance(report, ReadinessReport):
@@ -1473,6 +1647,36 @@ class AIProviderSettingsDialog(QDialog):
         self._update_save_state()
         self.cancel_button.setEnabled(True)
 
+    def _apply_openrouter_report(self, report: ReadinessReport) -> None:
+        self._openrouter_report = report
+        self._report = report
+        self._update_openrouter_status()
+
+        if self.provider_selector.currentText() == "OpenRouter":
+            if report.instructions:
+                self.instructions.setText("\n".join(report.instructions))
+            elif report.errors:
+                self.instructions.setText("\n".join(report.errors))
+            elif report.ready:
+                self.instructions.setText(
+                    "Ready. No installation steps are required."
+                )
+            else:
+                self.instructions.setText(
+                    "Configure an OpenRouter API key and refresh readiness."
+                )
+        self._update_save_state()
+
+    def _show_openrouter_refresh_failure(self, failure: str) -> None:
+        failure = failure.strip() or "OpenRouter refresh failed."
+        self.openrouter_readiness_status.setText("Not ready")
+        self.openrouter_readiness_detail.setText(f"Refresh failed: {failure}")
+        self.instructions.setText(f"OpenRouter refresh failed: {failure}")
+        self.refresh_button.setText("Refresh")
+        self.refresh_button.setEnabled(True)
+        self._update_save_state()
+        self.cancel_button.setEnabled(True)
+
     def _show_refresh_failure(
         self,
         failure: str,
@@ -1515,10 +1719,9 @@ class AIProviderSettingsDialog(QDialog):
         self.cancel_button.setEnabled(True)
 
     def accept(self) -> bool:
-        provider = (
-            "gemini"
-            if self.provider_selector.currentText() == "Gemini"
-            else "lmstudio"
+        provider = _PROVIDER_IDS.get(
+            self.provider_selector.currentText(),
+            "lmstudio",
         )
         snapshot = self._runtime_draft_snapshot
         if snapshot is None:
@@ -1552,6 +1755,14 @@ class AIProviderSettingsDialog(QDialog):
                 else token or snapshot["lmstudio_api_token"]
             )
             changed = changed or desired_token != snapshot["lmstudio_api_token"]
+        elif provider == "openrouter":
+            key = self.openrouter_api_key.text().strip()
+            desired_key = (
+                None
+                if self._clear_openrouter_key
+                else key or snapshot["openrouter_api_key"]
+            )
+            changed = changed or desired_key != snapshot["openrouter_api_key"]
         else:
             key = self.gemini_api_key.text().strip()
             desired_key = (
@@ -1654,6 +1865,54 @@ class AIProviderSettingsDialog(QDialog):
                     self,
                     "LM Studio",
                     f"Could not save LM Studio settings: {exc}",
+                )
+                return False
+        elif provider == "openrouter":
+            key = self.openrouter_api_key.text()
+            if callable(self._provider_applier):
+                try:
+                    self._openrouter_draft_applied = True
+                    result = self._provider_applier(
+                        "openrouter",
+                        openrouter_api_key=(
+                            key.strip()
+                            if key.strip()
+                            else None
+                        ),
+                        persist=False,
+                        clear_openrouter_key=self._clear_openrouter_key,
+                    )
+                    self._observe_background_result(
+                        result,
+                        "readiness refresh",
+                    )
+                except Exception as exc:
+                    self._rollback_runtime_draft()
+                    QMessageBox.warning(
+                        self,
+                        "OpenRouter",
+                        f"Could not apply OpenRouter settings: {exc}",
+                    )
+                    return False
+
+            try:
+                set_provider = getattr(self._config, "set_ai_provider", None) if self._config else None
+                if callable(set_provider):
+                    if not set_provider("openrouter"):
+                        raise ValueError("Could not persist the OpenRouter provider.")
+                set_key = getattr(self._config, "set_openrouter_api_key", None) if self._config else None
+                clear_key = getattr(self._config, "clear_openrouter_api_key", None) if self._config else None
+                if callable(set_key) and key.strip():
+                    set_key(key.strip())
+                elif callable(clear_key) and self._clear_openrouter_key:
+                    clear_key()
+            except Exception as exc:
+                self._restore_persisted_snapshot(snapshot)
+                self._rollback_runtime_draft()
+                QMessageBox.warning(
+                    self,
+                    "OpenRouter",
+                    f"Could not save OpenRouter settings: {exc}",
                 )
                 return False
         else:
