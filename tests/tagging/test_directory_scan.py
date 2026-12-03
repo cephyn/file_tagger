@@ -356,6 +356,29 @@ def test_gemini_preflight_rejects_unconfirmed_cache_miss(tmp_path) -> None:
     assert candidate_service.calls
 
 
+def test_openrouter_preflight_rejects_unconfirmed_cache_miss(tmp_path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source document", encoding="utf-8")
+    candidate_service = FakeCandidateService(cache_hit=False)
+    suggester = TagSuggester(
+        SimpleNamespace(),
+        modern_runtime=SimpleNamespace(active_provider="openrouter"),
+        candidate_service=candidate_service,
+    )
+    preflight = suggester.prepare_directory_scan((str(source),))
+
+    assert preflight.provider == "openrouter"
+    assert preflight.estimate.requires_confirmation is True
+    with pytest.raises(CloudCostConfirmationRequiredError) as exc_info:
+        suggester.recommend_preflight_tags(
+            preflight,
+            cost_confirmed=False,
+        )
+
+    assert exc_info.value.estimate is preflight.estimate
+    assert candidate_service.calls
+
+
 def test_gemini_preflight_uses_cached_recommendations_without_cloud_confirmation(
     tmp_path,
 ) -> None:

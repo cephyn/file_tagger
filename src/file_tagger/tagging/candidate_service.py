@@ -422,6 +422,7 @@ async def recommend_tags_async(
             existing_spelling=existing_spelling,
         )
         decisions: tuple[TagDecision, ...] = ()
+        decision_failed = False
         lmstudio_decision_batch = (
             candidates
             and decision_model.strip() != GEMINI_DECISION_MODEL
@@ -458,6 +459,7 @@ async def recommend_tags_async(
                 if inspect.isawaitable(decision_result)
                 else decision_result
             )
+            decision_failed = decided.failed
             decisions = tuple(
                 _typed_decision(
                     decision,
@@ -485,7 +487,8 @@ async def recommend_tags_async(
             confirmation_threshold=confirmation_threshold,
             decisions=decisions,
         )
-        if cache is not None:
+        if cache is not None and not decision_failed:
+            # A failed decision is a transient review; caching it would replay it.
             cache.store(stored)
         return stored
     finally:

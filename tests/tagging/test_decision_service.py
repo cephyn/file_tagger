@@ -15,6 +15,9 @@ from file_tagger.domain.errors import (
     LMStudioTimeoutError,
     LMStudioUnavailableError,
     ModelIncompatibleError,
+    OpenRouterAuthenticationError,
+    OpenRouterDecisionError,
+    OpenRouterRateLimitError,
 )
 from file_tagger.tagging.cache import CachedTagRecommendations
 from file_tagger.tagging.decision_service import decide_tags, decide_tags_async
@@ -60,6 +63,66 @@ def choice(decision: str, confidence: float) -> dict[str, Any]:
         "probabilities": probabilities,
         "confidence": confidence,
     }
+
+
+class OpenRouterDecisionFakeGateway:
+    provider = "openrouter"
+
+    def __init__(self, *, error: Exception | None = None, answers: Any = None) -> None:
+        self.error = error
+        self.answers = answers
+
+    async def system_one(
+        self,
+        model: str,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        keep_alive: float | str | None = "5m",
+    ) -> Any:
+        del model, state, questions, keep_alive
+        if self.error is not None:
+            raise self.error
+        return self.answers
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OpenRouterDecisionError("refused"),
+        OpenRouterRateLimitError("rate limited"),
+        OpenRouterAuthenticationError("bad key"),
+    ],
+)
+def test_openrouter_decision_failure_routes_to_review(error: Exception) -> None:
+    result = asyncio.run(
+        decide_tags_async(
+            "encounter table",
+            ["dungeon", "rpg"],
+            "openrouter/model",
+            gateway=OpenRouterDecisionFakeGateway(error=error),
+        )
+    )
+
+    assert [item.decision for item in result.decisions] == ["review", "review"]
+    assert [item.tag for item in result.decisions] == ["dungeon", "rpg"]
+    assert result.accepted == ()
+    assert result.failed is True
+
+
+def test_openrouter_malformed_decision_answer_routes_to_review() -> None:
+    result = asyncio.run(
+        decide_tags_async(
+            "encounter table",
+            ["dungeon"],
+            "openrouter/model",
+            gateway=OpenRouterDecisionFakeGateway(answers={"candidate_000": {}}),
+        )
+    )
+
+    assert [item.decision for item in result.decisions] == ["review"]
+    assert result.accepted == ()
+    assert result.failed is True
 
 
 def test_lmstudio_decision_role_batch_covers_all_system_one_questions() -> None:

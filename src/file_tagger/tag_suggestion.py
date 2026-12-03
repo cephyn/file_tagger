@@ -44,6 +44,7 @@ from .domain.errors import (
     DirectoryScanProviderChangedError,
     UnsupportedDocumentFileError,
     GeminiUnavailableError,
+    OpenRouterUnavailableError,
 )
 from .cost_estimator import (
     DirectoryGeminiBatchEstimate,
@@ -64,6 +65,7 @@ from .ui.cost_confirmation import CloudCostConfirmationDialog
 
 MAX_DOCUMENT_STATE_SAMPLE_BYTES = 16 * 1024
 _MISSING_RUNTIME_VALUE = object()
+_CLOUD_PROVIDER_LABELS = {"gemini": "Gemini", "openrouter": "OpenRouter"}
 _TRUNCATION_MARKER = "\n[truncated]"
 _STRUCTURED_TEXT_SUBTYPES = frozenset(
     {"calendar", "html", "rtf", "sgml", "xml"}
@@ -494,6 +496,18 @@ class TagSuggester:
                         raise GeminiUnavailableError(
                             "The Gemini embedding gateway is unavailable."
                         )
+                elif provider == "openrouter":
+                    for role_name, role_gateway in (
+                        ("candidate", selected_candidate_gateway),
+                        ("decision", selected_decision_gateway),
+                        ("embedding", selected_embedding_gateway),
+                    ):
+                        if role_gateway is None or isinstance(
+                            role_gateway, OllamaGateway
+                        ):
+                            raise OpenRouterUnavailableError(
+                                f"The OpenRouter {role_name} gateway is unavailable."
+                            )
                 elif selected_embedding_gateway is None:
                     selected_embedding_gateway = self._gateway
                 service = CandidateService(
@@ -1367,31 +1381,39 @@ def _runtime_model_digest(runtime: Any | None, role: str) -> str | None:
 
 def _runtime_selection_error(runtime: Any) -> str:
     provider = _runtime_provider(runtime)
+    cloud_label = _CLOUD_PROVIDER_LABELS.get(provider)
     report = getattr(runtime, "readiness", None)
     if report is None:
         reason = getattr(runtime, "unavailable_reason", None)
         if isinstance(reason, str) and reason.strip():
-            if provider == "gemini":
-                return f"Gemini readiness is unavailable: {reason}"
+            if cloud_label is not None:
+                return f"{cloud_label} readiness is unavailable: {reason}"
             return f"Modern runtime model selection is incomplete: {reason}"
-        if provider == "gemini":
+        if cloud_label is not None:
             return (
-                "Gemini readiness is unavailable: Gemini readiness has not completed."
+                f"{cloud_label} readiness is unavailable: "
+                f"{cloud_label} readiness has not completed."
             )
         return "Modern runtime model selection is incomplete."
 
-    if provider == "gemini":
-        gemini = getattr(report, "gemini", None)
-        if gemini is not None and getattr(gemini, "missing_key", False):
-            return "Gemini readiness is unavailable: Gemini API key is not configured."
+    if cloud_label is not None:
+        cloud = getattr(report, provider, None)
+        if cloud is not None and getattr(cloud, "missing_key", False):
+            return (
+                f"{cloud_label} readiness is unavailable: "
+                f"{cloud_label} API key is not configured."
+            )
         reasons = list(getattr(report, "errors", ()) or ())
         reasons.extend(getattr(report, "instructions", ()) or ())
-        if gemini is not None:
-            reasons.extend(getattr(gemini, "errors", ()) or ())
+        if cloud is not None:
+            reasons.extend(getattr(cloud, "errors", ()) or ())
         for reason in reasons:
             if isinstance(reason, str) and reason.strip():
-                return f"Gemini readiness is unavailable: {reason}"
-        return "Gemini readiness is unavailable: Gemini model selection is incomplete."
+                return f"{cloud_label} readiness is unavailable: {reason}"
+        return (
+            f"{cloud_label} readiness is unavailable: "
+            f"{cloud_label} model selection is incomplete."
+        )
 
     reasons = list(getattr(report, "errors", ()) or ())
     reasons.extend(getattr(report, "instructions", ()) or ())

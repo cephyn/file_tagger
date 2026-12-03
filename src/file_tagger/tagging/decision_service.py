@@ -9,7 +9,17 @@ from typing import Any, Literal, Protocol, TypeVar
 from ..adapters.gemini.gateway import GEMINI_DECISION_MODEL
 from ..adapters.lmstudio.gateway import LMStudioGateway
 from ..domain.contracts import DomainRecord, TagDecision
-from ..domain.errors import GeminiUnavailableError, LMStudioTimeoutError
+from ..domain.errors import (
+    GeminiUnavailableError,
+    LMStudioTimeoutError,
+    OpenRouterAccessDeniedError,
+    OpenRouterAuthenticationError,
+    OpenRouterBadRequestError,
+    OpenRouterDecisionError,
+    OpenRouterInsufficientCreditsError,
+    OpenRouterModelNotFoundError,
+    OpenRouterUnavailableError,
+)
 
 
 DEFAULT_DECISION_MODEL = "decision-key"
@@ -21,6 +31,16 @@ DISTRIBUTION_TOLERANCE = 1e-6
 T = TypeVar("T")
 TagOutcome = Literal["accept", "reject", "review"]
 CHOICE_OUTCOMES = frozenset({"accept", "reject", "review"})
+# OpenRouter failures fail closed: every candidate is routed to review.
+OPENROUTER_CALL_FAILURES = (
+    OpenRouterUnavailableError,
+    OpenRouterAuthenticationError,
+    OpenRouterInsufficientCreditsError,
+    OpenRouterAccessDeniedError,
+    OpenRouterModelNotFoundError,
+    OpenRouterBadRequestError,
+    OpenRouterDecisionError,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -43,6 +63,7 @@ class DecisionGateway(Protocol):
 
 class TagDecisionResult(DomainRecord):
     decisions: tuple[TagDecision, ...]
+    failed: bool = False
 
     @property
     def accepted(self) -> tuple[TagDecision, ...]:
@@ -97,6 +118,7 @@ async def decide_tags_async(
         )
     owns_gateway = gateway is None
     selected_gateway: DecisionGateway = gateway or LMStudioGateway()
+    fails_closed = getattr(selected_gateway, "provider", None) == "openrouter"
     try:
         lmstudio_batch = (
             lmstudio_role_batch
@@ -120,12 +142,43 @@ async def decide_tags_async(
                 state=document_state,
                 questions=questions,
             )
+    except OPENROUTER_CALL_FAILURES as exc:
+        if not fails_closed:
+            raise
+        return _openrouter_failure_result(checked_candidates, exc)
     finally:
         if owns_gateway:
             await _close_gateway(selected_gateway)
 
+    try:
+        decisions = _parse_decisions(response, question_candidates)
+    except ValueError as exc:
+        if not fails_closed:
+            raise
+        return _openrouter_failure_result(checked_candidates, exc)
+    return TagDecisionResult(decisions=decisions)
+
+
+def _openrouter_failure_result(
+    candidates: Sequence[_Candidate],
+    error: Exception,
+) -> TagDecisionResult:
+    logger.warning(
+        "OpenRouter decision failed; routing %s candidate tags to review: %s",
+        len(candidates),
+        error,
+    )
     return TagDecisionResult(
-        decisions=_parse_decisions(response, question_candidates)
+        decisions=tuple(
+            TagDecision(
+                tag=candidate.original,
+                decision="review",
+                confidence=0.0,
+                rationale="OpenRouter decision failed; human review is required.",
+            )
+            for candidate in candidates
+        ),
+        failed=True,
     )
 
 
