@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from ..adapters.openrouter.gateway import (
     OPENROUTER_BASE_URL,
     OPENROUTER_DECISION_MODEL,
+    OPENROUTER_EMBEDDING_DIMENSION,
     OPENROUTER_EMBEDDING_MODEL,
     OPENROUTER_GENERATION_MODEL,
     OpenRouterGateway,
@@ -15,10 +16,6 @@ from ..gemini.readiness import GeminiReadinessService, _blocked_features
 
 _ALL_ROLES = ("decision", "embedding", "generation")
 _CHECK_INSTRUCTION = "Check OpenRouter availability and API-key permissions."
-
-
-def _is_positive_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 class OpenRouterReadinessService:
@@ -126,9 +123,11 @@ class OpenRouterReadinessService:
                 blocked_model_roles.add(role)
                 errors.append(f"OpenRouter {role} readiness returned an incompatible profile.")
                 continue
-            if role == "embedding" and not _is_positive_int(profile.dimensions):
+            if role == "embedding" and profile.dimensions != OPENROUTER_EMBEDDING_DIMENSION:
                 blocked_model_roles.add(role)
-                errors.append("OpenRouter embedding dimension is not a positive integer.")
+                errors.append(
+                    f"OpenRouter embedding dimension must be {OPENROUTER_EMBEDDING_DIMENSION}."
+                )
                 continue
             profiles.append(profile)
 

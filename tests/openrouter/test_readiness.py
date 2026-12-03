@@ -164,18 +164,8 @@ def test_embedding_length_mismatch_blocks_embedding_role() -> None:
     assert "requested dimension 768" in " ".join(report.errors)
 
 
-def test_pinned_embedding_dimension_outside_fixed_tables_is_not_selected() -> None:
-    report = asyncio.run(
-        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=1024), "test-key").check(
-            SELECTED
-        )
-    )
-
-    assert report.selected_profile("embedding") is None
-
-
-@pytest.mark.parametrize("dimensions", [0, -1])
-def test_non_positive_probed_embedding_dimension_blocks_embedding_role(dimensions: int) -> None:
+@pytest.mark.parametrize("dimensions", [512, 1024])
+def test_probed_embedding_dimension_other_than_768_blocks_embedding_role(dimensions: int) -> None:
     report = asyncio.run(
         OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=dimensions), "test-key").check(
             SELECTED
@@ -184,7 +174,8 @@ def test_non_positive_probed_embedding_dimension_blocks_embedding_role(dimension
 
     assert report.ready is False
     assert report.blocked_model_roles == ("embedding",)
-    assert "embedding dimension" in " ".join(report.errors)
+    assert report.selected_profile("embedding") is None
+    assert "embedding dimension must be 768" in " ".join(report.errors)
 
 
 def test_embedding_probe_dimension_is_persisted_to_profile_records() -> None:
@@ -194,7 +185,7 @@ def test_embedding_probe_dimension_is_persisted_to_profile_records() -> None:
     with Session(engine) as session:
         asyncio.run(
             OpenRouterReadinessService(
-                FakeOpenRouterGateway(dimensions=512),
+                FakeOpenRouterGateway(dimensions=768),
                 "test-key",
                 session=session,
             ).check(SELECTED)
@@ -205,4 +196,4 @@ def test_embedding_probe_dimension_is_persisted_to_profile_records() -> None:
 
     assert record is not None
     assert record.model == OPENROUTER_EMBEDDING_MODEL
-    assert record.dimensions == 512
+    assert record.dimensions == 768
