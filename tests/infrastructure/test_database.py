@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 import sys
 from pathlib import Path
@@ -38,6 +39,15 @@ def test_upgrade_database_resolves_migrations_from_pyinstaller_bundle(
     assert config.get_main_option("script_location") == str(bundle / "alembic")
     assert config.attributes["database_path"] == database_path.expanduser().resolve()
     assert captured["revision"] == "head"
+
+
+def test_upgrade_database_keeps_existing_app_loggers_enabled(tmp_path: Path) -> None:
+    logger = logging.getLogger("file_tagger.test.upgrade_keeps_loggers")
+    logger.disabled = False
+
+    upgrade_database(tmp_path / "upgrade_logging.sqlite3")
+
+    assert logger.disabled is False
 
 
 def _add_indexed_file(session) -> int:

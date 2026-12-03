@@ -6,7 +6,6 @@ from .contracts import (
     GeminiReadiness,
     LMStudioReadiness,
     LocalModelChoice,
-    LocalModelSelections,
     ModelProfile,
     OllamaReadiness,
     OpenRouterReadiness,
@@ -76,6 +75,7 @@ class ReadinessReport(BaseModel):
         if (
             role == "embedding"
             and selected is not None
+            and self.provider != "openrouter"
             and selected.dimensions not in SUPPORTED_EMBEDDING_DIMENSIONS
         ):
             return None

@@ -92,11 +92,13 @@ class IndexingService:
             raise ValueError("An embedding profile is required.")
         if embedding_gateway is None and embedder is None:
             raise ValueError("An embedding gateway or embedder is required.")
-        if selected_profile.dimensions not in {256, 512, 768}:
+        # OpenRouter pins whatever size is probed at readiness, so it is not limited to the
+        # fixed vector tables that the local and Gemini providers use.
+        if cloud_provider != "openrouter" and selected_profile.dimensions not in {256, 512, 768}:
             raise ValueError("The embedding profile must use 256, 512, or 768 dimensions.")
-        if cloud_provider not in ("ollama", "lmstudio", "gemini"):
+        if cloud_provider not in ("ollama", "lmstudio", "gemini", "openrouter"):
             raise ValueError(
-                "Cloud provider must be 'ollama', 'lmstudio', or 'gemini'."
+                "Cloud provider must be 'ollama', 'lmstudio', 'gemini', or 'openrouter'."
             )
         self._repository = repository
         self._extractor = extractor

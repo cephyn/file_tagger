@@ -10,15 +10,15 @@ from ..adapters.openrouter.gateway import (
     OpenRouterGateway,
 )
 from ..domain.contracts import ModelProfile, OpenRouterReadiness
-from ..domain.readiness import (
-    SUPPORTED_EMBEDDING_DIMENSIONS,
-    ReadinessReport,
-    RequiredModels,
-)
+from ..domain.readiness import ReadinessReport, RequiredModels
 from ..gemini.readiness import GeminiReadinessService, _blocked_features
 
 _ALL_ROLES = ("decision", "embedding", "generation")
 _CHECK_INSTRUCTION = "Check OpenRouter availability and API-key permissions."
+
+
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 class OpenRouterReadinessService:
@@ -126,11 +126,9 @@ class OpenRouterReadinessService:
                 blocked_model_roles.add(role)
                 errors.append(f"OpenRouter {role} readiness returned an incompatible profile.")
                 continue
-            if role == "embedding" and profile.dimensions not in SUPPORTED_EMBEDDING_DIMENSIONS:
+            if role == "embedding" and not _is_positive_int(profile.dimensions):
                 blocked_model_roles.add(role)
-                errors.append(
-                    f"OpenRouter embedding dimension {profile.dimensions} is not supported."
-                )
+                errors.append("OpenRouter embedding dimension is not a positive integer.")
                 continue
             profiles.append(profile)
 

@@ -10,7 +10,8 @@ from file_tagger.persistence.models import Base
 
 config = context.config
 if config.config_file_name:
-    fileConfig(config.config_file_name)
+    # Keep already-created app loggers enabled; fileConfig disables them by default.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

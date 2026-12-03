@@ -425,6 +425,41 @@ def test_noncompleted_job_never_hides_previous_committed_revision(
     assert results[0].stale is False
 
 
+def _constructor_profile(dimensions: int) -> ModelProfile:
+    return ModelProfile(
+        role="embedding",
+        model="nvidia/nemotron-3.5-embed-8b",
+        digest="sha256:embedding",
+        context_length=1_000,
+        dimensions=dimensions,
+    )
+
+
+@pytest.mark.parametrize("dimensions", [1024, 4096])
+def test_openrouter_indexing_accepts_probed_dimension_outside_fixed_tables(dimensions: int) -> None:
+    IndexingService(
+        None,
+        extractor=None,
+        embedding_gateway=FixedGateway(),
+        embedding_profile=_constructor_profile(dimensions),
+        recover_on_startup=False,
+        cloud_provider="openrouter",
+    )
+
+
+@pytest.mark.parametrize("provider", ["ollama", "lmstudio", "gemini"])
+def test_fixed_table_providers_still_reject_dimensions_outside_256_512_768(provider: str) -> None:
+    with pytest.raises(ValueError, match="256, 512, or 768"):
+        IndexingService(
+            None,
+            extractor=None,
+            embedding_gateway=FixedGateway(),
+            embedding_profile=_constructor_profile(1024),
+            recover_on_startup=False,
+            cloud_provider=provider,
+        )
+
+
 def test_embedding_profile_change_requires_full_vector_reindex(
     tmp_path: Path,
 ) -> None:

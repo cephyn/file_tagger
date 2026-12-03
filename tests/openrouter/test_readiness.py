@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -133,16 +134,33 @@ def test_ready_report_publishes_three_role_profiles() -> None:
     assert selected_embedding.dimensions == 768
 
 
-def test_unsupported_probed_embedding_dimension_blocks_embedding_role() -> None:
+@pytest.mark.parametrize("dimensions", [1024, 4096])
+def test_probed_embedding_dimension_outside_legacy_allowlist_is_pinned(dimensions: int) -> None:
     report = asyncio.run(
-        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=4096), "test-key").check(
+        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=dimensions), "test-key").check(
+            SELECTED
+        )
+    )
+
+    assert report.ready is True
+    assert report.blocked_model_roles == ()
+    assert report.errors == ()
+    selected_embedding = report.selected_profile("embedding")
+    assert selected_embedding is not None
+    assert selected_embedding.dimensions == dimensions
+
+
+@pytest.mark.parametrize("dimensions", [0, -1])
+def test_non_positive_probed_embedding_dimension_blocks_embedding_role(dimensions: int) -> None:
+    report = asyncio.run(
+        OpenRouterReadinessService(FakeOpenRouterGateway(dimensions=dimensions), "test-key").check(
             SELECTED
         )
     )
 
     assert report.ready is False
     assert report.blocked_model_roles == ("embedding",)
-    assert "4096" in " ".join(report.errors)
+    assert "embedding dimension" in " ".join(report.errors)
 
 
 def test_embedding_probe_dimension_is_persisted_to_profile_records() -> None:
