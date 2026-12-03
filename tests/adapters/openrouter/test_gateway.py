@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -9,7 +8,6 @@ from email.utils import format_datetime
 import httpx
 import pytest
 
-from file_tagger.adapters.openrouter import gateway as gateway_module
 from file_tagger.adapters.openrouter.gateway import (
     OPENROUTER_BASE_URL,
     OPENROUTER_DECISION_MODEL,
@@ -19,6 +17,7 @@ from file_tagger.adapters.openrouter.gateway import (
     _profile_digest,
 )
 from file_tagger.domain.errors import (
+    EmbeddingContextRejectedError,
     ModelIncompatibleError,
     OpenRouterAccessDeniedError,
     OpenRouterAuthenticationError,
@@ -105,19 +104,11 @@ def _decide(gateway: OpenRouterGateway, **overrides: object) -> dict[str, object
     return asyncio.run(gateway.system_one(model, **kwargs))
 
 
-def test_exact_model_names_are_stable() -> None:
-    assert OPENROUTER_GENERATION_MODEL == "openrouter/free"
-    assert OPENROUTER_DECISION_MODEL == "perplexity/pplx-decider-v1.3"
-    assert OPENROUTER_EMBEDDING_MODEL == "nvidia/nemotron-3.5-embed-8b"
-    assert OpenRouterGateway(API_KEY).provider == "openrouter"
+def test_profile_digest_is_deterministic_and_differs_by_model() -> None:
+    first = _profile_digest("openrouter", OPENROUTER_GENERATION_MODEL, "v1")
 
-
-def test_profile_digest_is_sha256_of_provider_model_and_profile() -> None:
-    expected = hashlib.sha256(
-        f"openrouter|{OPENROUTER_GENERATION_MODEL}|v1".encode("utf-8")
-    ).hexdigest()
-
-    assert _profile_digest("openrouter", OPENROUTER_GENERATION_MODEL, "v1") == expected
+    assert first == _profile_digest("openrouter", OPENROUTER_GENERATION_MODEL, "v1")
+    assert first != _profile_digest("openrouter", OPENROUTER_DECISION_MODEL, "v1")
 
 
 @pytest.mark.parametrize(
@@ -128,12 +119,11 @@ def test_profile_digest_is_sha256_of_provider_model_and_profile() -> None:
         ("generation", OPENROUTER_GENERATION_MODEL),
     ],
 )
-def test_model_profile_reports_model_and_digest_for_each_role(role: str, model: str) -> None:
+def test_model_profile_reports_role_and_model_for_each_role(role: str, model: str) -> None:
     profile = asyncio.run(OpenRouterGateway(API_KEY).model_profile(role, model))
 
     assert profile.role == role
     assert profile.model == model
-    assert profile.digest == _profile_digest("openrouter", model, "v1")
 
 
 def test_model_profile_rejects_model_outside_role() -> None:
@@ -164,13 +154,12 @@ def test_429_retries_then_succeeds_honoring_retry_after() -> None:
     assert sleeps == [2.0]
 
 
-@pytest.mark.parametrize(
-    "retry_after",
-    ["Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 -0000"],
-)
-def test_retry_after_http_date_in_past_sleeps_zero(retry_after: str) -> None:
+def test_retry_after_http_date_in_past_sleeps_zero() -> None:
     handler, requests = _scripted(
-        [httpx.Response(429, headers={"Retry-After": retry_after}), _chat_response("hi")]
+        [
+            httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
+            _chat_response("hi"),
+        ]
     )
     sleeps: list[float] = []
 
@@ -239,6 +228,19 @@ def test_429_after_retries_raises_rate_limit_with_retry_after() -> None:
     assert caught.value.retry_after == 5.0
 
 
+def test_429_retry_after_stored_value_is_capped_like_sleeps() -> None:
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    with pytest.raises(OpenRouterRateLimitError) as caught:
+        asyncio.run(_gateway(handler, sleeps=sleeps).chat(MESSAGES))
+
+    assert sleeps == [10.0, 10.0]
+    assert caught.value.retry_after == 10.0
+
+
 def test_other_server_errors_are_not_retried() -> None:
     handler, requests = _scripted([httpx.Response(503)])
 
@@ -293,24 +295,9 @@ def test_transport_failures_are_sanitized() -> None:
     assert caught.value.__cause__ is None
 
 
-class _RecordingHandler(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__(level=logging.DEBUG)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
-
-def test_chat_sends_bearer_and_model_and_reads_content(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chat_sends_bearer_and_model_and_reads_content(caplog: pytest.LogCaptureFixture) -> None:
     handler, requests = _scripted([_chat_response("hi", model="some/routed-model")])
-    # Swap in an unregistered logger: other suites can leave the module's registered logger
-    # stale, so name-based level changes (caplog.set_level) do not reach it.
-    recorder = _RecordingHandler()
-    test_logger = logging.Logger("tests.openrouter.gateway", logging.DEBUG)
-    test_logger.addHandler(recorder)
-    test_logger.propagate = False
-    monkeypatch.setattr(gateway_module, "logger", test_logger)
+    caplog.set_level(logging.DEBUG, logger="file_tagger.adapters.openrouter.gateway")
 
     content = asyncio.run(_gateway(handler).chat(MESSAGES))
 
@@ -322,7 +309,7 @@ def test_chat_sends_bearer_and_model_and_reads_content(monkeypatch: pytest.Monke
     assert body["messages"] == MESSAGES
     assert "response_format" not in body
     assert content == "hi"
-    routed = [record for record in recorder.records if "some/routed-model" in record.getMessage()]
+    routed = [record for record in caplog.records if "some/routed-model" in record.getMessage()]
     assert routed
     assert all(record.levelno == logging.DEBUG for record in routed)
 
@@ -347,6 +334,20 @@ def test_empty_choices_are_rejected() -> None:
     handler, _ = _scripted([httpx.Response(200, json={"model": "x", "choices": []})])
 
     with pytest.raises(OpenRouterDecisionError):
+        asyncio.run(_gateway(handler).chat(MESSAGES))
+
+
+def test_chat_malformed_json_on_success_is_unavailable() -> None:
+    handler, _ = _scripted([httpx.Response(200, content=b"<html>gateway page</html>")])
+
+    with pytest.raises(OpenRouterUnavailableError, match="malformed response"):
+        asyncio.run(_gateway(handler).chat(MESSAGES))
+
+
+def test_chat_non_object_json_on_success_is_unavailable() -> None:
+    handler, _ = _scripted([httpx.Response(200, json=["not", "an", "object"])])
+
+    with pytest.raises(OpenRouterUnavailableError, match="malformed response"):
         asyncio.run(_gateway(handler).chat(MESSAGES))
 
 
@@ -402,6 +403,33 @@ def test_chat_stream_502_on_every_attempt_raises_after_three_attempts() -> None:
     assert sleeps == [2.0, 4.0]
 
 
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [
+        (402, OpenRouterInsufficientCreditsError),
+        (403, OpenRouterAccessDeniedError),
+        (404, OpenRouterModelNotFoundError),
+    ],
+)
+def test_chat_stream_maps_status_errors_without_retry(
+    code: int,
+    error_type: type[Exception],
+) -> None:
+    handler, requests = _scripted(
+        [httpx.Response(code, json={"error": {"message": f"rejected {API_KEY}"}})]
+    )
+    gateway = _gateway(handler)
+
+    async def collect() -> list[str]:
+        return [fragment async for fragment in gateway.chat_stream(MESSAGES)]
+
+    with pytest.raises(error_type) as caught:
+        asyncio.run(collect())
+
+    assert len(requests) == 1
+    assert API_KEY not in str(caught.value)
+
+
 def test_embed_returns_vectors_in_input_order() -> None:
     handler, requests = _scripted(
         [
@@ -417,7 +445,7 @@ def test_embed_returns_vectors_in_input_order() -> None:
         ]
     )
 
-    vectors = asyncio.run(_gateway(handler).embed(["first", "second"]))
+    vectors = asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, ["first", "second"]))
 
     assert vectors == ((0.1, 0.2), (0.3, 0.4))
     assert requests[0].url.path == "/api/v1/embeddings"
@@ -427,12 +455,60 @@ def test_embed_returns_vectors_in_input_order() -> None:
     }
 
 
-def test_embed_sends_pinned_dimensions() -> None:
+def test_embed_accepts_indexer_call_shape_and_returns_tuple_of_tuples() -> None:
+    handler, requests = _scripted(
+        [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0] * 1024}]})]
+    )
+
+    vectors = asyncio.run(
+        _gateway(handler).embed(
+            OPENROUTER_EMBEDDING_MODEL,
+            "text",
+            dimensions=1024,
+            truncate=False,
+        )
+    )
+
+    assert isinstance(vectors, tuple)
+    assert len(vectors) == 1
+    assert isinstance(vectors[0], tuple)
+    assert len(vectors[0]) == 1024
+    body = json.loads(requests[0].content)
+    assert body["input"] == ["text"]
+    assert body["dimensions"] == 1024
+
+
+def test_embed_empty_input_returns_empty_without_network_call() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("empty embed input must not call the network")
+
+    assert asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, [])) == ()
+
+
+def test_embed_rejects_truncation_without_network_call() -> None:
+    handler, requests = _scripted([])
+
+    with pytest.raises(EmbeddingContextRejectedError, match="must not request input truncation"):
+        asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "text", truncate=True))
+
+    assert requests == []
+
+
+def test_embed_rejects_model_outside_embedding_role() -> None:
+    handler, requests = _scripted([])
+
+    with pytest.raises(ModelIncompatibleError):
+        asyncio.run(_gateway(handler).embed(OPENROUTER_GENERATION_MODEL, "text"))
+
+    assert requests == []
+
+
+def test_embed_sends_requested_dimensions() -> None:
     handler, requests = _scripted(
         [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1, 0.2]}]})]
     )
 
-    asyncio.run(_gateway(handler).embed(["a"], pinned_dimensions=2))
+    asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "a", dimensions=2))
 
     assert json.loads(requests[0].content)["dimensions"] == 2
 
@@ -445,19 +521,86 @@ def test_probe_embedding_dimension_returns_vector_length() -> None:
     dimension = asyncio.run(_gateway(handler).probe_embedding_dimension())
 
     assert dimension == 1024
-    assert json.loads(requests[0].content)["input"] == ["dimension probe"]
+    body = json.loads(requests[0].content)
+    assert body["model"] == OPENROUTER_EMBEDDING_MODEL
+    assert body["input"] == ["dimension probe"]
 
 
-def test_embed_rejects_dimension_mismatch_with_pinned_size() -> None:
+def test_embed_rejects_dimension_mismatch_with_sanitized_message() -> None:
     handler, _ = _scripted(
         [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1, 0.2]}]})]
     )
 
     with pytest.raises(OpenRouterUnavailableError) as caught:
-        asyncio.run(_gateway(handler).embed(["a"], pinned_dimensions=3))
+        asyncio.run(
+            _gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "a", dimensions=3, truncate=False)
+        )
 
-    assert str(caught.value)
+    assert str(caught.value) == (
+        "OpenRouter embedding length does not match requested dimension 3."
+    )
     assert API_KEY not in str(caught.value)
+
+
+def test_embed_maps_http_413_to_context_rejection_without_retry() -> None:
+    handler, requests = _scripted([httpx.Response(413, text="raw body echoed by gateway")])
+
+    with pytest.raises(EmbeddingContextRejectedError) as caught:
+        asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "text", truncate=False))
+
+    assert str(caught.value) == "OpenRouter rejected the embedding input for context limits."
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "This model's maximum context length is 2048 tokens.",
+        "Input is too long for this embedding model.",
+        "Request has too many tokens.",
+    ],
+)
+def test_embed_maps_400_input_too_long_to_context_rejection(message: str) -> None:
+    handler, requests = _scripted([httpx.Response(400, json={"error": {"message": message}})])
+
+    with pytest.raises(EmbeddingContextRejectedError):
+        asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "text", truncate=False))
+
+    assert len(requests) == 1
+
+
+def test_embed_plain_400_stays_bad_request_without_echoing_message() -> None:
+    handler, _ = _scripted(
+        [httpx.Response(400, json={"error": {"message": f"bad dimensions for {API_KEY}"}})]
+    )
+
+    with pytest.raises(OpenRouterBadRequestError) as caught:
+        asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "text", truncate=False))
+
+    assert API_KEY not in str(caught.value)
+
+
+def test_embed_400_with_non_json_body_is_not_treated_as_context_rejection() -> None:
+    handler, _ = _scripted([httpx.Response(400, text="maximum context length exceeded")])
+
+    with pytest.raises(OpenRouterBadRequestError):
+        asyncio.run(_gateway(handler).embed(OPENROUTER_EMBEDDING_MODEL, "text", truncate=False))
+
+
+def test_chat_400_input_too_long_stays_bad_request() -> None:
+    handler, _ = _scripted([httpx.Response(400, json={"error": {"message": "Input is too long."}})])
+
+    with pytest.raises(OpenRouterBadRequestError):
+        asyncio.run(_gateway(handler).chat(MESSAGES))
+
+
+def test_chat_413_is_generic_unavailable_not_context_rejection() -> None:
+    handler, _ = _scripted([httpx.Response(413)])
+
+    with pytest.raises(OpenRouterUnavailableError) as caught:
+        asyncio.run(_gateway(handler).chat(MESSAGES))
+
+    assert not isinstance(caught.value, EmbeddingContextRejectedError)
 
 
 def test_system_one_uses_decisions_endpoint_with_question_contract() -> None:

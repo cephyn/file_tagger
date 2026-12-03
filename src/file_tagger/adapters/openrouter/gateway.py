@@ -12,6 +12,7 @@ import httpx
 
 from ...domain.contracts import ModelProfile, OpenRouterReadiness
 from ...domain.errors import (
+    EmbeddingContextRejectedError,
     ModelIncompatibleError,
     OpenRouterAccessDeniedError,
     OpenRouterAuthenticationError,
@@ -43,6 +44,23 @@ _MAX_ATTEMPTS = 3
 _RETRY_STATUSES = frozenset({429, 502})
 _MAX_RETRY_DELAY_SECONDS = 10.0
 _CHOICE_NAMES = frozenset({"accept", "reject", "review"})
+# Mirrors the Gemini embedding context markers, matched against parsed JSON error messages only.
+_EMBEDDING_CONTEXT_MARKERS = (
+    "413",
+    "request entity too large",
+    "payload too large",
+    "content too large",
+    "context length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "input is too long",
+    "input too long",
+    "prompt is too long",
+    "prompt too long",
+)
+_EMBEDDING_CONTEXT_MESSAGE = "OpenRouter rejected the embedding input for context limits."
 _STATUS_ERRORS: dict[int, tuple[type[Exception], str]] = {
     400: (OpenRouterBadRequestError, "OpenRouter rejected the request (HTTP 400)."),
     401: (OpenRouterAuthenticationError, "OpenRouter rejected the API key (HTTP 401)."),
@@ -91,12 +109,36 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
     return min(delay, _MAX_RETRY_DELAY_SECONDS)
 
 
-def _status_error(response: httpx.Response) -> Exception:
+def _error_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return ""
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if isinstance(error, str):
+        return error
+    message = error.get("message") if isinstance(error, Mapping) else None
+    return message if isinstance(message, str) else ""
+
+
+def _is_embedding_context_rejection(response: httpx.Response) -> bool:
+    if response.status_code == 413:
+        return True
+    if response.status_code != 400:
+        return False
+    message = _error_message(response).casefold()
+    return any(marker in message for marker in _EMBEDDING_CONTEXT_MARKERS)
+
+
+def _status_error(response: httpx.Response, *, embedding: bool = False) -> Exception:
     status = response.status_code
+    if embedding and _is_embedding_context_rejection(response):
+        return EmbeddingContextRejectedError(_EMBEDDING_CONTEXT_MESSAGE)
     if status == 429:
+        retry_after = _retry_after_seconds(response)
         return OpenRouterRateLimitError(
             "OpenRouter rate limit was exceeded (HTTP 429).",
-            retry_after=_retry_after_seconds(response),
+            retry_after=None if retry_after is None else min(retry_after, _MAX_RETRY_DELAY_SECONDS),
         )
     if status == 502:
         return OpenRouterProviderUnavailableError("OpenRouter provider is unavailable (HTTP 502).")
@@ -277,7 +319,13 @@ class OpenRouterGateway:
         if app_url:
             self._headers["HTTP-Referer"] = app_url
 
-    async def _post_json(self, path: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def _post_json(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        *,
+        embedding: bool = False,
+    ) -> Mapping[str, Any]:
         attempt = 1
         while True:
             try:
@@ -292,7 +340,7 @@ class OpenRouterGateway:
                 await self._sleep(_retry_delay(response, attempt))
                 attempt += 1
                 continue
-            raise _status_error(response)
+            raise _status_error(response, embedding=embedding)
 
     async def chat(
         self,
@@ -350,25 +398,36 @@ class OpenRouterGateway:
 
     async def embed(
         self,
-        texts: Sequence[str],
+        model: str,
+        text: str | Sequence[str],
         *,
-        pinned_dimensions: int | None = None,
+        dimensions: int | None = None,
+        truncate: Literal[False] = False,
     ) -> tuple[tuple[float, ...], ...]:
-        body: dict[str, Any] = {"model": OPENROUTER_EMBEDDING_MODEL, "input": list(texts)}
-        if pinned_dimensions is not None:
-            body["dimensions"] = pinned_dimensions
-        payload = await self._post_json("/api/v1/embeddings", body)
-        vectors = _embedding_vectors(payload, expected_count=len(texts))
-        if pinned_dimensions is not None and any(
-            len(vector) != pinned_dimensions for vector in vectors
-        ):
+        if truncate is not False:
+            raise EmbeddingContextRejectedError(
+                "OpenRouter embeddings must not request input truncation."
+            )
+        if model != OPENROUTER_EMBEDDING_MODEL:
+            raise ModelIncompatibleError(
+                f"OpenRouter embedding operations require {OPENROUTER_EMBEDDING_MODEL}."
+            )
+        inputs = [text] if isinstance(text, str) else list(text)
+        if not inputs:
+            return ()
+        body: dict[str, Any] = {"model": model, "input": inputs}
+        if dimensions is not None:
+            body["dimensions"] = dimensions
+        payload = await self._post_json("/api/v1/embeddings", body, embedding=True)
+        vectors = _embedding_vectors(payload, expected_count=len(inputs))
+        if dimensions is not None and any(len(vector) != dimensions for vector in vectors):
             raise OpenRouterUnavailableError(
-                f"OpenRouter embedding length does not match pinned dimension {pinned_dimensions}."
+                f"OpenRouter embedding length does not match requested dimension {dimensions}."
             )
         return vectors
 
     async def probe_embedding_dimension(self) -> int:
-        (vector,) = await self.embed(["dimension probe"])
+        (vector,) = await self.embed(OPENROUTER_EMBEDDING_MODEL, "dimension probe")
         return len(vector)
 
     async def system_one(
@@ -393,14 +452,12 @@ class OpenRouterGateway:
         return {"answers": _parse_decision_answers(raw_answers, questions)}
 
     async def readiness(self) -> OpenRouterReadiness:
-        key_configured = bool(self._api_key)
+        # The constructor rejects blank keys, so a constructed gateway always has a key.
         return OpenRouterReadiness(
-            available=key_configured,
-            key_configured=key_configured,
-            api_key_configured=key_configured,
-            missing_key=not key_configured,
+            available=True,
+            key_configured=True,
+            api_key_configured=True,
             base_url=OPENROUTER_BASE_URL,
-            errors=() if key_configured else ("OpenRouter API key is missing.",),
         )
 
     async def close(self) -> None:
