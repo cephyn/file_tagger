@@ -45,6 +45,42 @@ class GeminiAuthenticationError(FileTaggerError):
     """Raised when Gemini authentication fails."""
 
 
+class OpenRouterUnavailableError(FileTaggerError):
+    """Raised when OpenRouter provider operations are unavailable."""
+
+
+class OpenRouterAuthenticationError(FileTaggerError):
+    """Raised when OpenRouter rejects the API key (HTTP 401)."""
+
+
+class OpenRouterInsufficientCreditsError(FileTaggerError):
+    """Raised when OpenRouter reports insufficient credits (HTTP 402)."""
+
+
+class OpenRouterAccessDeniedError(FileTaggerError):
+    """Raised when OpenRouter blocks access, e.g. spend limit or disabled key (HTTP 403)."""
+
+
+class OpenRouterModelNotFoundError(FileTaggerError):
+    """Raised when OpenRouter reports an unknown model or no provider (HTTP 404)."""
+
+
+class OpenRouterBadRequestError(FileTaggerError):
+    """Raised when OpenRouter rejects a malformed request (HTTP 400)."""
+
+
+class OpenRouterRateLimitError(OpenRouterUnavailableError):
+    """Raised when OpenRouter keeps rate limiting after retries (HTTP 429)."""
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class OpenRouterProviderUnavailableError(OpenRouterUnavailableError):
+    """Raised when OpenRouter stays unavailable after retries (HTTP 502)."""
+
+
 class CloudCostConfirmationRequiredError(FileTaggerError):
     """Raised when a Gemini operation needs explicit local preflight approval."""
 
@@ -113,6 +149,10 @@ class StructuredOutputError(ModelIncompatibleError, ValueError):
 
 class GeminiStructuredOutputError(StructuredOutputError):
     """Raised when Gemini cannot produce the requested structured output."""
+
+
+class OpenRouterDecisionError(StructuredOutputError):
+    """Raised when OpenRouter returns a malformed, missing, or refused decision answer."""
 
 
 class UncitedAnswerError(StructuredOutputError):

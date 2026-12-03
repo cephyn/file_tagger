@@ -9,6 +9,7 @@ from .contracts import (
     LocalModelSelections,
     ModelProfile,
     OllamaReadiness,
+    OpenRouterReadiness,
 )
 
 
@@ -39,7 +40,7 @@ class ReadinessReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     ready: bool
-    provider: Literal["ollama", "lmstudio", "gemini"] = "lmstudio"
+    provider: Literal["ollama", "lmstudio", "gemini", "openrouter"] = "lmstudio"
     blocked_roles: tuple[str, ...] = ()
     blocked_model_roles: tuple[str, ...] = ()
     instructions: tuple[str, ...] = ()
@@ -51,6 +52,7 @@ class ReadinessReport(BaseModel):
     ollama: OllamaReadiness | None = None
     lm_studio: LMStudioReadiness | None = None
     gemini: GeminiReadiness | None = None
+    openrouter: OpenRouterReadiness | None = None
     hardware: object | None = None
     recommendation: object | None = None
     selected_models: RequiredModels | None = None
