@@ -25,8 +25,15 @@ from .adapters.gemini.gateway import (
 from .adapters.lmstudio.gateway import LMStudioGateway
 from .adapters.lmstudio.urls import DEFAULT_LM_STUDIO_BASE_URL
 from .adapters.ollama.gateway import OllamaGateway
+from .adapters.openrouter.gateway import (
+    OPENROUTER_DECISION_MODEL,
+    OPENROUTER_EMBEDDING_MODEL,
+    OPENROUTER_GENERATION_MODEL,
+    OpenRouterGateway,
+)
 from .extraction.docling_adapter import DoclingAdapter
 from .gemini.readiness import GeminiReadinessService
+from .openrouter.readiness import OpenRouterReadinessService
 from .indexing.repository import IndexingRepository
 from .indexing.repository import VectorIndexReadiness
 from .indexing.service import IndexingResult, IndexingService
@@ -340,6 +347,50 @@ class _FreshGeminiEmbeddingGateway(_FreshGeminiGateway):
     """Compatibility marker for the embedding-only Gemini gateway."""
 
 
+class _FreshOpenRouterGateway:
+    """Create and close OpenRouter gateways within each async invocation."""
+
+    provider = "openrouter"
+
+    def __init__(self, api_key: str) -> None:
+        self._api_key = api_key
+
+    async def _invoke(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        gateway = OpenRouterGateway(self._api_key)
+        try:
+            method = getattr(gateway, method_name)
+            return await method(*args, **kwargs)
+        finally:
+            await gateway.close()
+
+    async def model_profile(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("model_profile", *args, **kwargs)
+
+    async def embed(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("embed", *args, **kwargs)
+
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("chat", *args, **kwargs)
+
+    async def chat_stream(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        gateway = OpenRouterGateway(self._api_key)
+        try:
+            async for chunk in gateway.chat_stream(*args, **kwargs):
+                yield chunk
+        finally:
+            await gateway.close()
+
+    async def system_one(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._invoke("system_one", *args, **kwargs)
+
+    async def close(self) -> None:
+        return None
+
+
 class ModernRuntime:
     """Modern database and local-model services used alongside the legacy UI."""
 
@@ -362,6 +413,7 @@ class ModernRuntime:
         self._config = config
         self._active_provider = "lmstudio"
         self._gemini_api_key: str | None = None
+        self._openrouter_api_key: str | None = None
         self._lmstudio_base_url = DEFAULT_LM_STUDIO_BASE_URL
         self._lmstudio_api_token: str | None = None
         get_provider = getattr(config, "get_ai_provider", None)
@@ -370,7 +422,7 @@ class ModernRuntime:
                 provider = get_provider()
                 if provider == "ollama":
                     provider = "lmstudio"
-                if provider in ("lmstudio", "gemini"):
+                if provider in ("lmstudio", "gemini", "openrouter"):
                     self._active_provider = provider
             except Exception:
                 pass
@@ -380,6 +432,14 @@ class ModernRuntime:
                 key = get_key()
                 if isinstance(key, str) and key.strip():
                     self._gemini_api_key = key.strip()
+            except Exception:
+                pass
+        get_openrouter_key = getattr(config, "get_openrouter_api_key", None)
+        if callable(get_openrouter_key):
+            try:
+                key = get_openrouter_key()
+                if isinstance(key, str) and key.strip():
+                    self._openrouter_api_key = key.strip()
             except Exception:
                 pass
         get_lm_url = getattr(config, "get_lmstudio_base_url", None)
@@ -835,17 +895,21 @@ class ModernRuntime:
         persist: bool = True,
         clear_gemini_key: bool = False,
         clear_lmstudio_token: bool = False,
+        openrouter_api_key: str | None = None,
+        clear_openrouter_key: bool = False,
     ) -> Future[ReadinessReport | None]:
         normalized = provider.strip().lower() if isinstance(provider, str) else ""
         if normalized == "ollama":
             normalized = "lmstudio"
-        if normalized not in ("lmstudio", "gemini"):
-            raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
+        if normalized not in ("lmstudio", "gemini", "openrouter"):
+            raise ValueError("Provider must be 'lmstudio', 'gemini', or 'openrouter'.")
 
         if persist:
             set_provider = getattr(self._config, "set_ai_provider", None)
             if callable(set_provider) and not set_provider(normalized):
-                raise ValueError("Provider must be 'lmstudio' or 'gemini'.")
+                raise ValueError(
+                    "Provider must be 'lmstudio', 'gemini', or 'openrouter'."
+                )
 
         lmstudio_token_to_store: str | None = None
         if clear_lmstudio_token:
@@ -940,6 +1004,42 @@ class ModernRuntime:
         else:
             key_to_store = self._gemini_api_key
 
+        openrouter_key_to_store: str | None = None
+        if clear_openrouter_key:
+            openrouter_key_to_store = None
+            if persist:
+                clear_openrouter = getattr(
+                    self._config, "clear_openrouter_api_key", None
+                )
+                if callable(clear_openrouter):
+                    clear_openrouter()
+                else:
+                    set_openrouter = getattr(
+                        self._config, "set_openrouter_api_key", None
+                    )
+                    if callable(set_openrouter):
+                        set_openrouter(None)
+        elif isinstance(openrouter_api_key, str) and openrouter_api_key.strip():
+            openrouter_key_to_store = openrouter_api_key.strip()
+            if persist:
+                set_openrouter = getattr(self._config, "set_openrouter_api_key", None)
+                if callable(set_openrouter):
+                    set_openrouter(openrouter_key_to_store)
+        elif persist:
+            get_openrouter = getattr(self._config, "get_openrouter_api_key", None)
+            if callable(get_openrouter):
+                try:
+                    stored = get_openrouter()
+                    if isinstance(stored, str) and stored.strip():
+                        openrouter_key_to_store = stored.strip()
+                except Exception:
+                    pass
+            openrouter_key_to_store = (
+                openrouter_key_to_store or self._openrouter_api_key
+            )
+        else:
+            openrouter_key_to_store = self._openrouter_api_key
+
         old_gateways: list[Any] = []
         with self._lock:
             self._provider_generation += 1
@@ -958,6 +1058,7 @@ class ModernRuntime:
             )
             self._active_provider = normalized
             self._gemini_api_key = key_to_store
+            self._openrouter_api_key = openrouter_key_to_store
             if normalized == "lmstudio":
                 if lmstudio_url_to_store:
                     self._lmstudio_base_url = lmstudio_url_to_store
@@ -1110,6 +1211,7 @@ class ModernRuntime:
         with self._lock:
             provider = self._active_provider
             gemini_api_key = self._gemini_api_key
+            openrouter_api_key = self._openrouter_api_key
             lmstudio_base_url = self._lmstudio_base_url
             lmstudio_api_token = self._lmstudio_api_token
             if selection_generation is None:
@@ -1138,6 +1240,32 @@ class ModernRuntime:
                 else:
                     report = asyncio.run(
                         GeminiReadinessService(gateway, gemini_api_key).check(required)
+                    )
+            elif provider == "openrouter":
+                required = RequiredModels(
+                    embedding=OPENROUTER_EMBEDDING_MODEL,
+                    decision=OPENROUTER_DECISION_MODEL,
+                    generation=OPENROUTER_GENERATION_MODEL,
+                )
+                if openrouter_api_key:
+                    try:
+                        gateway = OpenRouterGateway(openrouter_api_key)
+                    except Exception:
+                        gateway = None
+                if self.session_factory is not None:
+                    with self.session_factory.begin() as session:
+                        report = asyncio.run(
+                            OpenRouterReadinessService(
+                                gateway,
+                                openrouter_api_key,
+                                session=session,
+                            ).check(required)
+                        )
+                else:
+                    report = asyncio.run(
+                        OpenRouterReadinessService(
+                            gateway, openrouter_api_key
+                        ).check(required)
                     )
             else:
                 with self._lock:
@@ -1190,6 +1318,11 @@ class ModernRuntime:
                         generation_gateway = _FreshGeminiGateway(
                             gemini_api_key
                         )
+                elif provider == "openrouter":
+                    if openrouter_api_key:
+                        generation_gateway = _FreshOpenRouterGateway(
+                            openrouter_api_key
+                        )
                 else:
                     generation_gateway = _FreshLMStudioGateway(
                         lmstudio_base_url,
@@ -1199,6 +1332,10 @@ class ModernRuntime:
                 if provider == "gemini":
                     embedding_gateway = _FreshGeminiEmbeddingGateway(
                         gemini_api_key or ""
+                    )
+                elif provider == "openrouter":
+                    embedding_gateway = _FreshOpenRouterGateway(
+                        openrouter_api_key or ""
                     )
                 else:
                     embedding_gateway = _FreshLMStudioEmbeddingGateway(
@@ -1233,6 +1370,16 @@ class ModernRuntime:
                         if decision_profile is not None:
                             decision_gateway = _FreshGeminiGateway(
                                 gemini_api_key
+                            )
+                elif provider == "openrouter":
+                    if openrouter_api_key:
+                        if generation_profile is not None:
+                            candidate_gateway = _FreshOpenRouterGateway(
+                                openrouter_api_key
+                            )
+                        if decision_profile is not None:
+                            decision_gateway = _FreshOpenRouterGateway(
+                                openrouter_api_key
                             )
                 else:
                     if generation_profile is not None:
@@ -1822,6 +1969,7 @@ class ModernRuntime:
             embedding_gateway: Any = self._embedding_gateway
             provider = self._active_provider
             gemini_api_key = self._gemini_api_key
+            openrouter_api_key = self._openrouter_api_key
         if gateway is None:
             if provider == "gemini":
                 if not gemini_api_key:
@@ -1829,6 +1977,12 @@ class ModernRuntime:
                         "The Gemini generation gateway is unavailable."
                     )
                 gateway = GeminiGateway(gemini_api_key)
+            elif provider == "openrouter":
+                if not openrouter_api_key:
+                    raise ModernSearchUnavailable(
+                        "The OpenRouter generation gateway is unavailable."
+                    )
+                gateway = _FreshOpenRouterGateway(openrouter_api_key)
             else:
                 with self._lock:
                     lmstudio_base_url = self._lmstudio_base_url
@@ -1844,6 +1998,12 @@ class ModernRuntime:
                         "The Gemini embedding gateway is unavailable."
                     )
                 embedding_gateway = _FreshGeminiEmbeddingGateway(gemini_api_key)
+            elif provider == "openrouter":
+                if not openrouter_api_key:
+                    raise ModernSearchUnavailable(
+                        "The OpenRouter embedding gateway is unavailable."
+                    )
+                embedding_gateway = _FreshOpenRouterGateway(openrouter_api_key)
             else:
                 with self._lock:
                     lmstudio_base_url = self._lmstudio_base_url

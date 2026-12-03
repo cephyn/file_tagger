@@ -19,6 +19,7 @@ from file_tagger.domain.contracts import (
     HardwareReport,
     LMStudioReadiness,
     ModelProfile,
+    OpenRouterReadiness,
 )
 from file_tagger.extraction.docling_adapter import ExtractedDocument, ExtractedPage
 from file_tagger.indexing.repository import IndexingRepository
@@ -121,12 +122,14 @@ class ProviderConfig:
         *,
         provider="lmstudio",
         api_key=None,
+        openrouter_api_key=None,
         lmstudio_base_url="http://127.0.0.1:1234",
         lmstudio_api_token=None,
     ) -> None:
         self.paths = paths
         self.provider = provider
         self.api_key = api_key
+        self.openrouter_api_key = openrouter_api_key
         self.lmstudio_base_url = lmstudio_base_url
         self.lmstudio_api_token = lmstudio_api_token
         self.lmstudio_models: dict[str, str | None] = {}
@@ -138,7 +141,7 @@ class ProviderConfig:
         return self.provider
 
     def set_ai_provider(self, provider: str) -> bool:
-        if provider not in ("lmstudio", "gemini"):
+        if provider not in ("lmstudio", "gemini", "openrouter"):
             return False
         self.provider = provider
         return True
@@ -169,6 +172,15 @@ class ProviderConfig:
 
     def clear_gemini_api_key(self) -> None:
         self.api_key = None
+
+    def get_openrouter_api_key(self) -> str | None:
+        return self.openrouter_api_key
+
+    def set_openrouter_api_key(self, api_key: str) -> None:
+        self.openrouter_api_key = api_key.strip()
+
+    def clear_openrouter_api_key(self) -> None:
+        self.openrouter_api_key = None
 
 
 def test_modern_runtime_wait_for_readiness_returns_published_report(
@@ -1425,6 +1437,116 @@ def test_modern_runtime_routes_tagging_gateways_when_embedding_is_blocked(
     assert isinstance(runtime.generation_gateway, _FreshLMStudioGateway)
     assert isinstance(runtime.candidate_gateway, _FreshLMStudioGateway)
     assert isinstance(runtime.decision_gateway, _FreshLMStudioGateway)
+    assert runtime.embedding_gateway is None
+    assert runtime._indexing_service is None
+
+
+def test_openrouter_provider_builds_openrouter_gateways(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(
+        paths,
+        provider="openrouter",
+        openrouter_api_key="stored-key",
+    )
+
+    class FakeOpenRouterGateway:
+        def __init__(self, api_key) -> None:
+            assert api_key == "stored-key"
+
+        async def readiness(self):
+            return OpenRouterReadiness(
+                available=True,
+                key_configured=True,
+                api_key_configured=True,
+            )
+
+        async def model_profile(self, role, model):
+            return ModelProfile(
+                role=role,
+                model=model,
+                digest=f"sha256:openrouter-{role}",
+                context_length=2048,
+                capabilities=(role,),
+            )
+
+        async def probe_embedding_dimension(self) -> int:
+            return 768
+
+        async def close(self) -> None:
+            return None
+
+    class UnexpectedLMStudioGateway:
+        def __init__(self, *args, **kwargs) -> None:
+            raise AssertionError("OpenRouter must not construct LM Studio gateways.")
+
+    monkeypatch.setattr(
+        "file_tagger.modern_context.OpenRouterGateway",
+        FakeOpenRouterGateway,
+    )
+    monkeypatch.setattr(
+        "file_tagger.modern_context.LMStudioGateway",
+        UnexpectedLMStudioGateway,
+    )
+    runtime = initialize_modern_runtime(
+        paths,
+        config,
+        "password",
+        start_readiness=False,
+    )
+    report = runtime.start_readiness().result(timeout=5)
+
+    assert report is not None
+    assert report.provider == "openrouter"
+    assert report.ready is True
+    assert runtime.active_provider == "openrouter"
+    for gateway in (
+        runtime.candidate_gateway,
+        runtime.decision_gateway,
+        runtime.generation_gateway,
+        runtime.embedding_gateway,
+    ):
+        assert gateway is not None
+        assert gateway.provider == "openrouter"
+        assert not isinstance(gateway, (_FreshLMStudioGateway, _FreshGeminiGateway))
+    assert runtime._indexing_service is not None
+
+
+def test_openrouter_provider_without_key_reports_blocked_roles(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    paths = _paths(tmp_path, monkeypatch)
+    config = ProviderConfig(paths, provider="openrouter")
+
+    class UnexpectedGateway:
+        def __init__(self, *args, **kwargs) -> None:
+            raise AssertionError("A keyless OpenRouter runtime must not build gateways.")
+
+    monkeypatch.setattr(
+        "file_tagger.modern_context.OpenRouterGateway",
+        UnexpectedGateway,
+    )
+    monkeypatch.setattr(
+        "file_tagger.modern_context.LMStudioGateway",
+        UnexpectedGateway,
+    )
+    runtime = initialize_modern_runtime(
+        paths,
+        config,
+        "password",
+        start_readiness=False,
+    )
+    report = runtime.start_readiness().result(timeout=5)
+
+    assert report is not None
+    assert report.provider == "openrouter"
+    assert report.ready is False
+    assert report.openrouter is not None
+    assert report.openrouter.missing_key is True
+    assert set(report.blocked_model_roles) == {"decision", "embedding", "generation"}
+    assert runtime.candidate_gateway is None
+    assert runtime.decision_gateway is None
+    assert runtime.generation_gateway is None
     assert runtime.embedding_gateway is None
     assert runtime._indexing_service is None
 
