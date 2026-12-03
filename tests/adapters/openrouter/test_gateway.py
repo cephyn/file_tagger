@@ -3,10 +3,13 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
+from file_tagger.adapters.openrouter import gateway as gateway_module
 from file_tagger.adapters.openrouter.gateway import (
     OPENROUTER_BASE_URL,
     OPENROUTER_DECISION_MODEL,
@@ -117,6 +120,29 @@ def test_profile_digest_is_sha256_of_provider_model_and_profile() -> None:
     assert _profile_digest("openrouter", OPENROUTER_GENERATION_MODEL, "v1") == expected
 
 
+@pytest.mark.parametrize(
+    ("role", "model"),
+    [
+        ("embedding", OPENROUTER_EMBEDDING_MODEL),
+        ("decision", OPENROUTER_DECISION_MODEL),
+        ("generation", OPENROUTER_GENERATION_MODEL),
+    ],
+)
+def test_model_profile_reports_model_and_digest_for_each_role(role: str, model: str) -> None:
+    profile = asyncio.run(OpenRouterGateway(API_KEY).model_profile(role, model))
+
+    assert profile.role == role
+    assert profile.model == model
+    assert profile.digest == _profile_digest("openrouter", model, "v1")
+
+
+def test_model_profile_rejects_model_outside_role() -> None:
+    with pytest.raises(ModelIncompatibleError):
+        asyncio.run(
+            OpenRouterGateway(API_KEY).model_profile("decision", OPENROUTER_GENERATION_MODEL)
+        )
+
+
 @pytest.mark.parametrize("api_key", ["", "   "])
 def test_missing_key_is_rejected(api_key: str) -> None:
     with pytest.raises(OpenRouterAuthenticationError) as caught:
@@ -135,6 +161,50 @@ def test_429_retries_then_succeeds_honoring_retry_after() -> None:
 
     assert content == "hi"
     assert len(requests) == 2
+    assert sleeps == [2.0]
+
+
+@pytest.mark.parametrize(
+    "retry_after",
+    ["Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 -0000"],
+)
+def test_retry_after_http_date_in_past_sleeps_zero(retry_after: str) -> None:
+    handler, requests = _scripted(
+        [httpx.Response(429, headers={"Retry-After": retry_after}), _chat_response("hi")]
+    )
+    sleeps: list[float] = []
+
+    asyncio.run(_gateway(handler, sleeps=sleeps).chat(MESSAGES))
+
+    assert len(requests) == 2
+    assert sleeps == [0.0]
+
+
+def test_retry_after_http_date_in_future_sleeps_until_that_time() -> None:
+    retry_at = datetime.now(UTC) + timedelta(seconds=5)
+    handler, _ = _scripted(
+        [
+            httpx.Response(429, headers={"Retry-After": format_datetime(retry_at, usegmt=True)}),
+            _chat_response("hi"),
+        ]
+    )
+    sleeps: list[float] = []
+
+    asyncio.run(_gateway(handler, sleeps=sleeps).chat(MESSAGES))
+
+    # HTTP dates have whole-second precision, so the sleep is slightly under five seconds.
+    assert len(sleeps) == 1
+    assert 3.0 <= sleeps[0] <= 5.0
+
+
+def test_unparseable_retry_after_falls_back_to_backoff() -> None:
+    handler, _ = _scripted(
+        [httpx.Response(429, headers={"Retry-After": "soon-ish"}), _chat_response("hi")]
+    )
+    sleeps: list[float] = []
+
+    asyncio.run(_gateway(handler, sleeps=sleeps).chat(MESSAGES))
+
     assert sleeps == [2.0]
 
 
@@ -223,11 +293,24 @@ def test_transport_failures_are_sanitized() -> None:
     assert caught.value.__cause__ is None
 
 
-def test_chat_sends_bearer_and_model_and_reads_content(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+class _RecordingHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_chat_sends_bearer_and_model_and_reads_content(monkeypatch: pytest.MonkeyPatch) -> None:
     handler, requests = _scripted([_chat_response("hi", model="some/routed-model")])
-    caplog.set_level(logging.DEBUG, logger="file_tagger.adapters.openrouter.gateway")
+    # Swap in an unregistered logger: other suites can leave the module's registered logger
+    # stale, so name-based level changes (caplog.set_level) do not reach it.
+    recorder = _RecordingHandler()
+    test_logger = logging.Logger("tests.openrouter.gateway", logging.DEBUG)
+    test_logger.addHandler(recorder)
+    test_logger.propagate = False
+    monkeypatch.setattr(gateway_module, "logger", test_logger)
 
     content = asyncio.run(_gateway(handler).chat(MESSAGES))
 
@@ -239,7 +322,7 @@ def test_chat_sends_bearer_and_model_and_reads_content(
     assert body["messages"] == MESSAGES
     assert "response_format" not in body
     assert content == "hi"
-    routed = [record for record in caplog.records if "some/routed-model" in record.getMessage()]
+    routed = [record for record in recorder.records if "some/routed-model" in record.getMessage()]
     assert routed
     assert all(record.levelno == logging.DEBUG for record in routed)
 
@@ -283,6 +366,40 @@ def test_chat_stream_yields_content_deltas_until_done() -> None:
 
     assert asyncio.run(collect()) == ["a", "b"]
     assert json.loads(requests[0].content)["stream"] is True
+
+
+def test_chat_stream_retries_429_before_content_then_yields() -> None:
+    stream_body = b'data: {"choices":[{"delta":{"content":"a"}}]}\n\ndata: [DONE]\n\n'
+    handler, requests = _scripted([httpx.Response(429), httpx.Response(200, content=stream_body)])
+    sleeps: list[float] = []
+    gateway = _gateway(handler, sleeps=sleeps)
+
+    async def collect() -> list[str]:
+        return [fragment async for fragment in gateway.chat_stream(MESSAGES)]
+
+    assert asyncio.run(collect()) == ["a"]
+    assert len(requests) == 2
+    assert sleeps == [2.0]
+
+
+def test_chat_stream_502_on_every_attempt_raises_after_three_attempts() -> None:
+    requests: list[httpx.Request] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(502)
+
+    gateway = _gateway(handler, sleeps=sleeps)
+
+    async def collect() -> list[str]:
+        return [fragment async for fragment in gateway.chat_stream(MESSAGES)]
+
+    with pytest.raises(OpenRouterProviderUnavailableError):
+        asyncio.run(collect())
+
+    assert len(requests) == 3
+    assert sleeps == [2.0, 4.0]
 
 
 def test_embed_returns_vectors_in_input_order() -> None:
@@ -339,6 +456,7 @@ def test_embed_rejects_dimension_mismatch_with_pinned_size() -> None:
     with pytest.raises(OpenRouterUnavailableError) as caught:
         asyncio.run(_gateway(handler).embed(["a"], pinned_dimensions=3))
 
+    assert str(caught.value)
     assert API_KEY not in str(caught.value)
 
 

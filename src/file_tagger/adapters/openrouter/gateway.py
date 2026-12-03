@@ -1,14 +1,16 @@
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any, Literal
 import asyncio
 import hashlib
 import json
 import logging
 import math
-from typing import Any
 
 import httpx
 
-from ...domain.contracts import OpenRouterReadiness
+from ...domain.contracts import ModelProfile, OpenRouterReadiness
 from ...domain.errors import (
     ModelIncompatibleError,
     OpenRouterAccessDeniedError,
@@ -28,7 +30,14 @@ OPENROUTER_BASE_URL = "https://openrouter.ai"
 OPENROUTER_GENERATION_MODEL = "openrouter/free"
 OPENROUTER_DECISION_MODEL = "perplexity/pplx-decider-v1.3"
 OPENROUTER_EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-8b"
+OPENROUTER_PROFILE_VERSION = "v1"
+# Conservative placeholders: OpenRouter does not publish these windows, and openrouter/free
+# routes each request to a model with an unknown window.
+OPENROUTER_GENERATION_CONTEXT_LENGTH = 32_768
+OPENROUTER_DECISION_CONTEXT_LENGTH = 32_768
+OPENROUTER_EMBEDDING_CONTEXT_LENGTH = 2_048
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
+ModelRole = Literal["embedding", "decision", "generation"]
 
 _MAX_ATTEMPTS = 3
 _RETRY_STATUSES = frozenset({429, 502})
@@ -60,10 +69,20 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     try:
         seconds = float(value)
     except ValueError:
-        return None
+        return _http_date_seconds(value)
     if not math.isfinite(seconds) or seconds < 0:
         return None
     return seconds
+
+
+def _http_date_seconds(value: str) -> float | None:
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def _retry_delay(response: httpx.Response, attempt: int) -> float:
@@ -297,29 +316,37 @@ class OpenRouterGateway:
             "messages": list(messages),
             "stream": True,
         }
-        try:
-            async with self._client.stream(
-                "POST",
-                "/api/v1/chat/completions",
-                json=body,
-                headers=self._headers,
-            ) as response:
-                if not response.is_success:
-                    await response.aread()
-                    raise _status_error(response)
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[len("data:") :].strip()
-                    if data == "[DONE]":
+        attempt = 1
+        while True:
+            # Retries happen only before the first body line is read, so no output is repeated.
+            try:
+                async with self._client.stream(
+                    "POST",
+                    "/api/v1/chat/completions",
+                    json=body,
+                    headers=self._headers,
+                ) as response:
+                    if response.is_success:
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[len("data:") :].strip()
+                            if data == "[DONE]":
+                                return
+                            fragment = _stream_fragment(data)
+                            if fragment:
+                                yield fragment
                         return
-                    fragment = _stream_fragment(data)
-                    if fragment:
-                        yield fragment
-        except httpx.HTTPError:
-            raise OpenRouterUnavailableError(
-                "OpenRouter request failed before a response was received."
-            ) from None
+                    await response.aread()
+                    if response.status_code not in _RETRY_STATUSES or attempt >= _MAX_ATTEMPTS:
+                        raise _status_error(response)
+                    retry_delay = _retry_delay(response, attempt)
+            except httpx.HTTPError:
+                raise OpenRouterUnavailableError(
+                    "OpenRouter request failed before a response was received."
+                ) from None
+            await self._sleep(retry_delay)
+            attempt += 1
 
     async def embed(
         self,
@@ -379,3 +406,43 @@ class OpenRouterGateway:
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    async def model_profile(self, role: ModelRole, model: str) -> ModelProfile:
+        if role not in ("embedding", "decision", "generation"):
+            raise ModelIncompatibleError("Unknown OpenRouter model role.")
+
+        expected = {
+            "embedding": OPENROUTER_EMBEDDING_MODEL,
+            "decision": OPENROUTER_DECISION_MODEL,
+            "generation": OPENROUTER_GENERATION_MODEL,
+        }[role]
+        if model != expected:
+            raise ModelIncompatibleError(
+                f"The OpenRouter {role} role does not support model {model!r}."
+            )
+
+        digest = _profile_digest("openrouter", model, OPENROUTER_PROFILE_VERSION)
+        if role == "embedding":
+            # Dimensions are probed and pinned at runtime, so they are not part of the profile.
+            return ModelProfile(
+                role="embedding",
+                model=model,
+                digest=digest,
+                context_length=OPENROUTER_EMBEDDING_CONTEXT_LENGTH,
+                capabilities=("embedding",),
+            )
+        if role == "decision":
+            return ModelProfile(
+                role="decision",
+                model=model,
+                digest=digest,
+                context_length=OPENROUTER_DECISION_CONTEXT_LENGTH,
+                capabilities=("decision", "choice", "structured-output"),
+            )
+        return ModelProfile(
+            role="generation",
+            model=model,
+            digest=digest,
+            context_length=OPENROUTER_GENERATION_CONTEXT_LENGTH,
+            capabilities=("completion", "streaming", "structured-output"),
+        )
