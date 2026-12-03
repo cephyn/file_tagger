@@ -9,7 +9,8 @@ It is local-first:
 - Semantic search uses `sqlite-vec`.
 - Document conversion uses Docling.
 - Ollama is the default for chat, decisions, and embeddings.
-- Gemini is available as an optional cloud provider selected explicitly in Settings.
+- Gemini and OpenRouter are available as optional cloud providers selected
+  explicitly in Settings.
 - Direct local model loading and other cloud AI providers are not supported.
 
 ## Requirements
@@ -19,6 +20,7 @@ It is local-first:
 - [Ollama](https://ollama.com/download) installed and running for the default
   local provider
 - A Google Gemini API key for the optional Gemini provider
+- An OpenRouter API key for the optional OpenRouter provider
 - `uv` for dependency and environment management
 
 Ollama remains the default provider and AI features remain disabled until the
@@ -167,6 +169,49 @@ output length, retries, account discounts, caching, and tax can change the
 bill. Ollama remains local and requires no cloud-cost confirmation. Interactive
 RAG chat is outside this file-index preflight and is handled separately.
 
+## Configure OpenRouter
+
+1. Open **Settings > AI Provider**.
+2. Select **OpenRouter**.
+3. Enter an OpenRouter API key. The key is not shown after it is saved.
+4. Save and refresh OpenRouter readiness.
+
+The OpenRouter API key is stored in the same encrypted per-user configuration
+as the Gemini key. Use **Clear OpenRouter Key** to remove it. Readiness checks
+the key against OpenRouter before any role is reported as ready; a rejected key
+blocks every OpenRouter role.
+
+OpenRouter uses these fixed model IDs:
+
+```text
+openrouter/free                    generation (chat)
+perplexity/pplx-decider-v1.3       tag decisions
+nvidia/nemotron-3.5-embed-8b       embeddings
+```
+
+The embedding model is requested at 768 dimensions, the only size the local
+vector index stores, so OpenRouter embeddings are not interchangeable with
+Ollama or Gemini vectors. Selecting OpenRouter, like Gemini, queues a reindex
+before semantic search resumes. OpenRouter readiness failure does not silently
+fall back to Ollama, and tag decisions that fail (including a rate-limited or
+unavailable provider) route the candidate to manual review rather than
+accepting it.
+
+OpenRouter can return HTTP 429 when a free model is busy. File Tagger retries
+429 and 502 responses up to three times, honoring `Retry-After` when it is
+provided, and then reports the error. It does not switch to another provider.
+
+The `:free` labels on the OpenRouter model pages are display labels only; the
+model IDs above are the API identifiers.
+
+### OpenRouter cost preflight
+
+The OpenRouter model IDs above are free-tier routes, so their estimated cost is
+$0. OpenRouter may route `openrouter/free` to paid models, so the preflight
+states that possibility. The same cloud confirmation as Gemini appears before
+any OpenRouter embedding or tag-analysis call, and directory scans show one
+batch confirmation for all eligible files. Canceling makes no OpenRouter calls.
+
 ### Directory scan auto-tagging
 
 When you choose **Scan Directory**, File Tagger asks whether to include
@@ -280,14 +325,14 @@ Remove-Item Env:FILE_TAGGER_RUN_OLLAMA_TESTS
 - Markdown-context planning and cited local RAG answers
 - Resumable, transactionally swapped indexing jobs
 - Ollama readiness, hardware, disk, and benchmark diagnostics
-- Optional Gemini readiness and provider-specific settings
+- Optional Gemini and OpenRouter readiness and provider-specific settings
 - Explicit migration backup and legacy Chroma inventory
 
 ## Project layout
 
 ```text
 src/file_tagger/
-  adapters/       Ollama and Gemini external adapters
+  adapters/       Ollama, Gemini, and OpenRouter external adapters
   domain/         Pydantic contracts and application errors
   extraction/     Docling extraction and page/vision quality
   indexing/       Chunking, embedding coverage, and resumable jobs
@@ -307,8 +352,9 @@ src/file_tagger/
 
 - Ollama endpoints must resolve to loopback hosts.
 - Ollama cloud model tags and remote Ollama hosts are rejected.
-- Gemini is optional; its API key is stored in the encrypted per-user
-  configuration and is never written to logs or status text.
+- Gemini and OpenRouter are optional; their API keys are stored in the
+  encrypted per-user configuration and are never written to logs or status
+  text.
 - Legacy cloud credentials and provider fields are not migrated.
 - Configuration is password-protected and encrypted locally.
 - Recovery keys are displayed once and never written to logs or status text.
