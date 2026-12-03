@@ -13,6 +13,7 @@ from file_tagger.adapters.openrouter.gateway import (
 )
 from file_tagger.domain.contracts import ModelProfile, OpenRouterReadiness
 from file_tagger.domain.errors import (
+    OpenRouterAuthenticationError,
     OpenRouterModelNotFoundError,
     OpenRouterUnavailableError,
 )
@@ -34,12 +35,16 @@ class FakeOpenRouterGateway:
         dimensions: int = 768,
         probe_error: BaseException | None = None,
         profile_errors: dict[str, BaseException] | None = None,
+        readiness_error: BaseException | None = None,
     ) -> None:
         self.dimensions = dimensions
         self.probe_error = probe_error
         self.profile_errors = profile_errors or {}
+        self.readiness_error = readiness_error
 
     async def readiness(self) -> OpenRouterReadiness:
+        if self.readiness_error is not None:
+            raise self.readiness_error
         return OpenRouterReadiness(
             available=True,
             key_configured=True,
@@ -75,6 +80,21 @@ def test_missing_key_blocks_every_role_without_exposing_key() -> None:
     assert report.openrouter is not None
     assert report.openrouter.missing_key is True
     assert report.openrouter.ready is False
+    assert "test-key" not in report.model_dump_json()
+
+
+def test_rejected_key_blocks_every_role_and_publishes_no_profiles() -> None:
+    gateway = FakeOpenRouterGateway(
+        readiness_error=OpenRouterAuthenticationError("OpenRouter rejected the API key (HTTP 401)."),
+    )
+
+    report = asyncio.run(OpenRouterReadinessService(gateway, "test-key").check(SELECTED))
+
+    assert report.ready is False
+    assert report.blocked_model_roles == ("decision", "embedding", "generation")
+    assert report.profiles == ()
+    assert report.selected_profile("decision") is None
+    assert report.selected_profile("generation") is None
     assert "test-key" not in report.model_dump_json()
 
 

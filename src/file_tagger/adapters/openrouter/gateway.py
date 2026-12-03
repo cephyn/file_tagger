@@ -321,17 +321,20 @@ class OpenRouterGateway:
         if app_url:
             self._headers["HTTP-Referer"] = app_url
 
-    async def _post_json(
+    async def _request_json(
         self,
+        method: str,
         path: str,
-        body: Mapping[str, Any],
+        body: Mapping[str, Any] | None = None,
         *,
         embedding: bool = False,
     ) -> Mapping[str, Any]:
         attempt = 1
         while True:
             try:
-                response = await self._client.post(path, json=body, headers=self._headers)
+                response = await self._client.request(
+                    method, path, json=body, headers=self._headers
+                )
             except httpx.HTTPError:
                 raise OpenRouterUnavailableError(
                     "OpenRouter request failed before a response was received."
@@ -353,7 +356,7 @@ class OpenRouterGateway:
         body: dict[str, Any] = {"model": OPENROUTER_GENERATION_MODEL, "messages": list(messages)}
         if structured:
             body["response_format"] = {"type": "json_object"}
-        payload = await self._post_json("/api/v1/chat/completions", body)
+        payload = await self._request_json("POST", "/api/v1/chat/completions", body)
         logger.debug("OpenRouter routed chat request to model %s.", payload.get("model"))
         content = _chat_content(payload)
         if structured:
@@ -420,7 +423,7 @@ class OpenRouterGateway:
         body: dict[str, Any] = {"model": model, "input": inputs}
         if dimensions is not None:
             body["dimensions"] = dimensions
-        payload = await self._post_json("/api/v1/embeddings", body, embedding=True)
+        payload = await self._request_json("POST", "/api/v1/embeddings", body, embedding=True)
         vectors = _embedding_vectors(payload, expected_count=len(inputs))
         if dimensions is not None and any(len(vector) != dimensions for vector in vectors):
             raise OpenRouterUnavailableError(
@@ -449,7 +452,7 @@ class OpenRouterGateway:
             )
         shared_input = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
         body = {"model": model, "state": shared_input, "questions": dict(questions)}
-        payload = await self._post_json("/api/alpha/decisions", body)
+        payload = await self._request_json("POST", "/api/alpha/decisions", body)
         raw_answers = payload.get("answers")
         if not isinstance(raw_answers, Mapping):
             raise OpenRouterDecisionError(
@@ -458,7 +461,8 @@ class OpenRouterGateway:
         return {"answers": _parse_decision_answers(raw_answers, questions)}
 
     async def readiness(self) -> OpenRouterReadiness:
-        # The constructor rejects blank keys, so a constructed gateway always has a key.
+        # Validates the key with an authenticated call; auth failures raise through _status_error.
+        await self._request_json("GET", "/api/v1/key")
         return OpenRouterReadiness(
             available=True,
             key_configured=True,

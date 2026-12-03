@@ -711,15 +711,25 @@ def test_system_one_rejects_inconsistent_probabilities(answer: dict[str, object]
         _decide(_gateway(handler))
 
 
-def test_readiness_checks_key_presence_without_network() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("readiness must not call the network")
+def test_readiness_validates_key_with_authenticated_call() -> None:
+    handler, requests = _scripted([httpx.Response(200, json={"data": {"label": "test"}})])
 
     readiness = asyncio.run(_gateway(handler).readiness())
 
-    assert readiness.ready
+    assert readiness.available
     assert readiness.key_configured
     assert readiness.base_url == OPENROUTER_BASE_URL
+    assert len(requests) == 1
+    assert requests[0].method == "GET"
+    assert requests[0].url.path == "/api/v1/key"
+    assert requests[0].headers["Authorization"] == f"Bearer {API_KEY}"
+
+
+def test_readiness_raises_on_rejected_key() -> None:
+    handler, _ = _scripted([httpx.Response(401, json={"error": {"message": "bad key"}})])
+
+    with pytest.raises(OpenRouterAuthenticationError):
+        asyncio.run(_gateway(handler).readiness())
 
 
 def test_close_closes_only_the_owned_client() -> None:
