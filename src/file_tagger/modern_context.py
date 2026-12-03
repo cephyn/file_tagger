@@ -1247,25 +1247,36 @@ class ModernRuntime:
                     decision=OPENROUTER_DECISION_MODEL,
                     generation=OPENROUTER_GENERATION_MODEL,
                 )
+                gateway = None
                 if openrouter_api_key:
                     try:
                         gateway = OpenRouterGateway(openrouter_api_key)
                     except Exception:
                         gateway = None
+
+                async def _check_openrouter(service):
+                    try:
+                        return await service.check(required)
+                    finally:
+                        if gateway is not None:
+                            await gateway.close()
+
                 if self.session_factory is not None:
                     with self.session_factory.begin() as session:
                         report = asyncio.run(
-                            OpenRouterReadinessService(
-                                gateway,
-                                openrouter_api_key,
-                                session=session,
-                            ).check(required)
+                            _check_openrouter(
+                                OpenRouterReadinessService(
+                                    gateway,
+                                    openrouter_api_key,
+                                    session=session,
+                                )
+                            )
                         )
                 else:
                     report = asyncio.run(
-                        OpenRouterReadinessService(
-                            gateway, openrouter_api_key
-                        ).check(required)
+                        _check_openrouter(
+                            OpenRouterReadinessService(gateway, openrouter_api_key)
+                        )
                     )
             else:
                 with self._lock:
