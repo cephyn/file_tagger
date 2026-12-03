@@ -27,6 +27,7 @@ from ..extraction.docling_adapter import (
     STANDALONE_IMAGE_SUFFIXES,
 )
 from ..persistence.models import GeminiDirectoryBatchApproval
+from ..provider_ids import CLOUD_PROVIDERS, LOCAL_PROVIDERS
 from .chunker import DocumentChunk, chunk_document
 from .embedder import EmbeddedChunk, EmbeddingBatchResult, embed_document_chunks
 from .repository import IndexingRepository, JobCheckpoint, JobState
@@ -94,7 +95,7 @@ class IndexingService:
             raise ValueError("An embedding gateway or embedder is required.")
         if selected_profile.dimensions not in {256, 512, 768}:
             raise ValueError("The embedding profile must use 256, 512, or 768 dimensions.")
-        if cloud_provider not in ("ollama", "lmstudio", "gemini", "openrouter"):
+        if cloud_provider not in (*LOCAL_PROVIDERS, *CLOUD_PROVIDERS):
             raise ValueError(
                 "Cloud provider must be 'ollama', 'lmstudio', 'gemini', or 'openrouter'."
             )
@@ -141,8 +142,8 @@ class IndexingService:
         self,
         file_paths: Iterable[str | Path],
     ) -> GeminiDirectoryBatchEstimate:
-        if self._cloud_provider != "gemini":
-            raise ValueError("Gemini directory batch preparation requires the Gemini provider.")
+        if self._cloud_provider not in CLOUD_PROVIDERS:
+            raise ValueError("Directory batch preparation requires a cloud provider.")
 
         canonical_paths = tuple(
             sorted(
@@ -194,7 +195,7 @@ class IndexingService:
         base_estimate = estimate_directory_gemini_batch_cost(
             tuple(document_states),
             tuple(chunks_by_file),
-            "gemini",
+            self._cloud_provider,
             file_paths=canonical_paths,
             file_hashes=tuple(file_hashes),
             index_identity=self._index_version,
@@ -210,7 +211,7 @@ class IndexingService:
         )
         approval = self._repository.create_gemini_directory_batch_approval(
             batch_id,
-            provider="gemini",
+            provider=self._cloud_provider,
             model_digest=self._profile.digest,
             index_version=self._index_version,
             source_digest=estimate.approved_source_digest,
@@ -253,7 +254,10 @@ class IndexingService:
             approval = self._prepared_gemini_batches.get(batch_id)
         if approval is None:
             return False
-        if self._cloud_provider != "gemini" or approval.provider != "gemini":
+        if (
+            self._cloud_provider not in CLOUD_PROVIDERS
+            or approval.provider != self._cloud_provider
+        ):
             return False
         if approval.model_digest != self._profile.digest:
             return False
@@ -277,7 +281,7 @@ class IndexingService:
         return True
 
     def batch_approval_is_valid(self, job_id: int) -> bool:
-        if self._cloud_provider != "gemini":
+        if self._cloud_provider not in CLOUD_PROVIDERS:
             return False
         if self._repository.cancellation_requested(job_id):
             return False
@@ -289,7 +293,7 @@ class IndexingService:
         approval = self._batch_approval_for_job(job_id)
         if approval is None:
             return False
-        if not approval.approved or approval.provider != "gemini":
+        if not approval.approved or approval.provider != self._cloud_provider:
             return False
         canonical_approval_paths = {
             str(Path(path).expanduser().resolve())
@@ -341,7 +345,7 @@ class IndexingService:
         return None
 
     def cloud_cost_estimate(self, job_id: int) -> CloudCostEstimate | None:
-        if self._cloud_provider != "gemini":
+        if self._cloud_provider not in CLOUD_PROVIDERS:
             return None
         approval = self._batch_approval_for_job(job_id)
         if approval is not None:
@@ -392,7 +396,7 @@ class IndexingService:
             estimate = estimate_directory_gemini_batch_cost(
                 tuple(document_states),
                 tuple(chunks_by_file),
-                "gemini",
+                self._cloud_provider,
                 file_paths=canonical_paths,
                 file_hashes=tuple(file_hashes),
                 index_identity=self._index_version,
@@ -425,7 +429,7 @@ class IndexingService:
         return estimate_cloud_cost(
             checkpoint.chunks,
             document_state,
-            provider="gemini",
+            provider=self._cloud_provider,
             include_vision=include_vision,
         )
 
@@ -569,7 +573,7 @@ class IndexingService:
                     needs_confirmation = not self.batch_approval_is_valid(job_id)
                 else:
                     needs_confirmation = (
-                        self._cloud_provider == "gemini"
+                        self._cloud_provider in CLOUD_PROVIDERS
                         and not checkpoint.cloud_confirmed
                     )
             else:
@@ -634,7 +638,7 @@ class IndexingService:
                 if batch_approval is not None:
                     needs_confirmation = not self.batch_approval_is_valid(job_id)
                 else:
-                    needs_confirmation = self._cloud_provider == "gemini"
+                    needs_confirmation = self._cloud_provider in CLOUD_PROVIDERS
 
             if needs_confirmation:
                 paused = self._repository.pause_for_cloud_confirmation(
@@ -654,7 +658,7 @@ class IndexingService:
                     failure={
                         "code": "cloud_cost_confirmation_required",
                         "summary": (
-                            "Gemini processing is paused until the local cost "
+                            "Cloud processing is paused until the local cost "
                             "estimate is approved."
                         ),
                     },
@@ -961,7 +965,7 @@ class IndexingService:
         current_digest = compute_directory_batch_source_digest(
             tuple(document_states),
             tuple(chunks_by_file),
-            "gemini",
+            self._cloud_provider,
             file_paths=canonical_paths,
             file_hashes=tuple(file_hashes),
             index_identity=self._index_version,
@@ -1024,7 +1028,7 @@ class IndexingService:
         estimate = estimate_directory_gemini_batch_cost(
             tuple(document_states),
             tuple(chunks_by_file),
-            "gemini",
+            self._cloud_provider,
             file_paths=canonical_paths,
             file_hashes=tuple(file_hashes),
             index_identity=self._index_version,

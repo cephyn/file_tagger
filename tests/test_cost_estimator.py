@@ -213,3 +213,21 @@ def test_directory_batch_source_digest_includes_file_path_and_hash() -> None:
     )
 
     assert original.approved_source_digest != changed.approved_source_digest
+
+
+def test_openrouter_free_roles_estimate_zero() -> None:
+    estimate = estimate_directory_gemini_batch_cost(
+        ("x" * 400,),
+        ((_chunk("x" * 400, 0),),),
+        provider="openrouter",
+    )
+
+    assert estimate.provider == "openrouter"
+    assert estimate.requires_confirmation is True
+    assert estimate.embedding_tokens == 100
+    assert estimate.estimated_usd_minimum == Decimal("0")
+    assert estimate.estimated_usd_expected == Decimal("0")
+    assert estimate.estimated_usd_maximum == Decimal("0")
+    assert all(item.usd == Decimal("0") for item in estimate.breakdown)
+    assert "openrouter/free" in estimate.model_ids
+    assert any("routed model" in note for note in estimate.assumptions)

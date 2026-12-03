@@ -23,6 +23,7 @@ from ..domain.errors import (
     GeminiUnavailableError,
     CloudCostConfirmationRequiredError,
 )
+from ..provider_ids import CLOUD_PROVIDERS
 from .cache import CachedTagRecommendations, TagRecommendationCache
 from .decision_service import (
     DEFAULT_DECISION_MODEL,
@@ -211,7 +212,7 @@ async def recommend_tags_async(
         embedding_gateway is None
         or embedding_gateway is gateway
         or isinstance(embedding_gateway, OllamaGateway)
-        or getattr(embedding_gateway, "provider", None) != "gemini"
+        or getattr(embedding_gateway, "provider", None) not in CLOUD_PROVIDERS
     ):
         raise GeminiUnavailableError(
             "The Gemini embedding gateway is unavailable."

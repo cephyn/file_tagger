@@ -1304,6 +1304,19 @@ def test_successful_revision_replaces_fts_and_vector_rows_together(
         ) == 1
 
 
+def test_openrouter_profile_accepts_768_dimensions() -> None:
+    service = IndexingService(
+        None,
+        extractor=None,
+        embedding_gateway=FixedGateway(),
+        embedding_profile=_constructor_profile(768),
+        recover_on_startup=False,
+        cloud_provider="openrouter",
+    )
+
+    assert service._cloud_provider == "openrouter"
+
+
 def test_gemini_preflight_stops_before_embedding_until_confirmed(
     tmp_path: Path,
 ) -> None:
@@ -1343,6 +1356,42 @@ def test_gemini_preflight_stops_before_embedding_until_confirmed(
     completed = service.resume(preflight.job_id)
 
     assert completed.status == "completed"
+    assert gateway.texts
+
+
+def test_openrouter_directory_batch_requires_confirmation(tmp_path: Path) -> None:
+    database = tmp_path / "openrouter-batch.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    gateway = CountingGateway(texts=[])
+    service = IndexingService(
+        repository,
+        extractor=MutableExtractor(
+            extraction(source, marker="openrouter document", file_hash="unused")
+        ),
+        embedding_gateway=gateway,
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="nvidia/nemotron-3.5-embed-8b",
+            digest="sha256:openrouter",
+            context_length=2_048,
+            dimensions=768,
+        ),
+        cloud_provider="openrouter",
+    )
+    estimate = service.prepare_gemini_directory_batch((source,))
+    job_id = service.queue(source, batch_id=estimate.batch_id)
+
+    assert estimate.provider == "openrouter"
+    assert estimate.requires_confirmation is True
+    assert service.resume(job_id).status == "awaiting_confirmation"
+    assert gateway.texts == []
+
+    assert service.approve_gemini_directory_batch(estimate.batch_id) is True
+    assert service.batch_approval_is_valid(job_id) is True
+    assert service.resume(job_id).status == "completed"
     assert gateway.texts
 
 

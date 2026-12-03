@@ -7,6 +7,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..cost_estimator import CloudCostEstimate, DirectoryGeminiBatchEstimate
+from ..provider_ids import CLOUD_PROVIDERS
+
+_PROVIDER_NAMES = {"gemini": "Gemini", "openrouter": "OpenRouter"}
 
 
 class CloudCostConfirmationDialog(QDialog):
@@ -17,7 +20,8 @@ class CloudCostConfirmationDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.estimate = estimate
-        self.setWindowTitle("Confirm Gemini Cloud Processing")
+        provider_name = _PROVIDER_NAMES.get(estimate.provider, "Cloud")
+        self.setWindowTitle(f"Confirm {provider_name} Cloud Processing")
         self.setModal(True)
         self.setMinimumWidth(520)
 
@@ -30,16 +34,16 @@ class CloudCostConfirmationDialog(QDialog):
             not is_directory_batch
             and estimate.chunk_count == 0
             and estimate.embedding_tokens == 0
-            and estimate.provider == "gemini"
+            and estimate.provider in CLOUD_PROVIDERS
         )
         self.title_label = QLabel(
             (
-                "Estimated Gemini directory batch cost"
+                f"Estimated {provider_name} directory batch cost"
                 if is_directory_batch
                 else (
-                    "Estimated Gemini directory tag analysis cost"
+                    f"Estimated {provider_name} directory tag analysis cost"
                     if is_directory_tag_analysis
-                    else "Estimated Gemini cost"
+                    else f"Estimated {provider_name} cost"
                 )
             )
         )
@@ -109,7 +113,7 @@ class CloudCostConfirmationDialog(QDialog):
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setObjectName("cancel_cloud_cost")
         self.cancel_button.clicked.connect(self.reject)
-        self.start_button = QPushButton("Start Gemini Processing")
+        self.start_button = QPushButton(f"Start {provider_name} Processing")
         self.start_button.setObjectName("start_gemini_processing")
         self.start_button.clicked.connect(self.accept)
         button_layout.addWidget(self.cancel_button)

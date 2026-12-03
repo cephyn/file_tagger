@@ -33,6 +33,7 @@ from ..domain.errors import (
     StructuredOutputError,
     UncitedAnswerError,
 )
+from ..provider_ids import CLOUD_PROVIDERS
 from ..search.hybrid import SearchFilters
 from ..search.results import SearchCitation, SearchResult, make_result
 from ..tagging.decision_service import DecisionGateway
@@ -184,7 +185,7 @@ class RagService:
             embedding_gateway is None
             or embedding_gateway is gateway
             or isinstance(embedding_gateway, OllamaGateway)
-            or getattr(embedding_gateway, "provider", None) != "gemini"
+            or getattr(embedding_gateway, "provider", None) not in CLOUD_PROVIDERS
         ):
             raise GeminiUnavailableError(
                 "The Gemini embedding gateway is unavailable."

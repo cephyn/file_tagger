@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
@@ -9,10 +9,16 @@ from .adapters.gemini.gateway import (
     GEMINI_EMBEDDING_MODEL,
     GEMINI_GENERATION_MODEL,
 )
+from .adapters.openrouter.gateway import (
+    OPENROUTER_DECISION_MODEL,
+    OPENROUTER_EMBEDDING_MODEL,
+    OPENROUTER_GENERATION_MODEL,
+)
 from .indexing.chunker import DocumentChunk, estimate_token_count
 
 
-CostProvider = Literal["ollama", "gemini"]
+CostProvider = Literal["ollama", "gemini", "openrouter"]
+_COST_PROVIDERS = ("ollama", "gemini", "openrouter")
 SIX_PLACES = Decimal("0.000001")
 MILLION = Decimal("1000000")
 
@@ -62,6 +68,29 @@ class CloudPricingTable:
         )
 
 
+# OpenRouter roles use `:free` models, so every role is priced at zero.
+_OPENROUTER_FREE_PRICING = CloudPricingTable(
+    embedding_usd_per_million=Decimal("0"),
+    generation_input_usd_per_million=Decimal("0"),
+    generation_output_usd_per_million=Decimal("0"),
+    decision_input_usd_per_million=Decimal("0"),
+    decision_output_usd_per_million=Decimal("0"),
+)
+_OPENROUTER_ROLE_MODELS = {
+    "embedding": OPENROUTER_EMBEDDING_MODEL,
+    "candidate": OPENROUTER_GENERATION_MODEL,
+    "decision": OPENROUTER_DECISION_MODEL,
+    "vision": OPENROUTER_GENERATION_MODEL,
+    "output": OPENROUTER_GENERATION_MODEL,
+}
+_OPENROUTER_FREE_ASSUMPTIONS = (
+    "Token counts use 1 token per 4 characters.",
+    "OpenRouter free-model roles are estimated at $0.",
+    "openrouter/free bills at the routed model's price when a paid model is routed.",
+    "Provider rate limits, retries, and actual output length may change usage.",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class CloudCostEstimate:
     provider: CostProvider
@@ -96,6 +125,21 @@ def _rounded_usd(value: Decimal) -> Decimal:
     return value.quantize(SIX_PLACES, rounding=ROUND_HALF_UP)
 
 
+def _as_openrouter_free(estimate: CloudCostEstimate) -> CloudCostEstimate:
+    """Relabel a token-count estimate computed with zero pricing as OpenRouter."""
+    breakdown = tuple(
+        replace(item, model=_OPENROUTER_ROLE_MODELS[item.role]) for item in estimate.breakdown
+    )
+    return replace(
+        estimate,
+        provider="openrouter",
+        model_ids=tuple(dict.fromkeys(item.model for item in breakdown)),
+        breakdown=breakdown,
+        pricing_version="openrouter-free-v1",
+        assumptions=_OPENROUTER_FREE_ASSUMPTIONS,
+    )
+
+
 def estimate_cloud_cost(
     chunks: Sequence[DocumentChunk],
     document_state: str,
@@ -104,10 +148,20 @@ def estimate_cloud_cost(
     pricing: CloudPricingTable | None = None,
     include_vision: bool = False,
 ) -> CloudCostEstimate:
-    if provider not in ("ollama", "gemini"):
-        raise ValueError("Provider must be 'ollama' or 'gemini'.")
+    if provider not in _COST_PROVIDERS:
+        raise ValueError("Provider must be 'ollama', 'gemini', or 'openrouter'.")
     if not isinstance(document_state, str):
         raise ValueError("Document state must be a string.")
+
+    if provider == "openrouter":
+        return _as_openrouter_free(
+            estimate_cloud_cost(
+                chunks,
+                document_state,
+                "gemini",
+                pricing=_OPENROUTER_FREE_PRICING,
+            )
+        )
 
     chunk_count = len(chunks)
     if provider == "ollama":
@@ -264,10 +318,19 @@ def estimate_tag_analysis_cost(
     *,
     pricing: CloudPricingTable | None = None,
 ) -> CloudCostEstimate:
-    if provider not in ("ollama", "gemini"):
-        raise ValueError("Provider must be 'ollama' or 'gemini'.")
+    if provider not in _COST_PROVIDERS:
+        raise ValueError("Provider must be 'ollama', 'gemini', or 'openrouter'.")
     if any(not isinstance(document_state, str) for document_state in document_states):
         raise ValueError("Document states must be strings.")
+
+    if provider == "openrouter":
+        return _as_openrouter_free(
+            estimate_tag_analysis_cost(
+                document_states,
+                "gemini",
+                pricing=_OPENROUTER_FREE_PRICING,
+            )
+        )
 
     if provider == "ollama":
         return CloudCostEstimate(
@@ -371,8 +434,8 @@ def compute_directory_batch_source_digest(
     file_hashes: Sequence[str] | None = None,
     index_identity: str = "directory-index-v1",
 ) -> str:
-    if provider not in ("ollama", "gemini"):
-        raise ValueError("Provider must be 'ollama' or 'gemini'.")
+    if provider not in _COST_PROVIDERS:
+        raise ValueError("Provider must be 'ollama', 'gemini', or 'openrouter'.")
     if len(document_states) != len(chunks_by_file):
         raise ValueError("chunks_by_file length must match document_states.")
     if file_paths is not None and len(file_paths) != len(document_states):
@@ -441,14 +504,38 @@ def estimate_directory_gemini_batch_cost(
     file_hashes: Sequence[str] | None = None,
     index_identity: str = "directory-index-v1",
 ) -> DirectoryGeminiBatchEstimate:
-    if provider not in ("ollama", "gemini"):
-        raise ValueError("Provider must be 'ollama' or 'gemini'.")
+    if provider not in _COST_PROVIDERS:
+        raise ValueError("Provider must be 'ollama', 'gemini', or 'openrouter'.")
     if len(document_states) != len(chunks_by_file):
         raise ValueError("chunks_by_file length must match document_states.")
     if any(not isinstance(document_state, str) for document_state in document_states):
         raise ValueError("Document states must be strings.")
     if standalone_vision_jobs < 0:
         raise ValueError("Standalone vision job count cannot be negative.")
+
+    if provider == "openrouter":
+        gemini_shaped = estimate_directory_gemini_batch_cost(
+            document_states,
+            chunks_by_file,
+            "gemini",
+            pricing=_OPENROUTER_FREE_PRICING,
+            include_vision=include_vision,
+            standalone_vision_jobs=standalone_vision_jobs,
+            file_paths=file_paths,
+            file_hashes=file_hashes,
+            index_identity=index_identity,
+        )
+        return replace(
+            _as_openrouter_free(gemini_shaped),
+            approved_source_digest=compute_directory_batch_source_digest(
+                document_states,
+                chunks_by_file,
+                "openrouter",
+                file_paths=file_paths,
+                file_hashes=file_hashes,
+                index_identity=index_identity,
+            ),
+        )
 
     file_count = len(document_states)
     chunk_count = sum(len(chunks) for chunks in chunks_by_file)

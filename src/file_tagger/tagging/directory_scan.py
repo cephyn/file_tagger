@@ -30,7 +30,7 @@ class DirectoryScanSkippedFile(DomainRecord):
 
 class DirectoryScanPreflight(DomainRecord):
     files: tuple[DirectoryScanFile, ...] = ()
-    provider: Literal["ollama", "gemini"]
+    provider: Literal["ollama", "gemini", "openrouter"]
     estimate: CloudCostEstimate
     batch_source_digest: str = ""
     chunks_by_file: Mapping[str, tuple[DocumentChunk, ...]] = Field(default_factory=dict)

@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 from ..domain.contracts import TagDecision
 from ..persistence.models import File
+from ..provider_ids import CLOUD_PROVIDERS
 from ..tag_suggestion import TagSuggester
 from ..tagging.directory_scan import DirectoryScanPreflight, DirectoryScanResult
 from ..utils import iter_visible_files
@@ -180,7 +181,7 @@ class DirectoryScanWorker(QThread):
                 cancellation_check=lambda: self.stop_requested,
             )
             if (
-                preflight.provider == "gemini"
+                preflight.provider in CLOUD_PROVIDERS
                 and preflight.estimate.requires_confirmation
             ):
                 if self.stop_requested:

@@ -357,6 +357,43 @@ def test_exact_gemini_embedding_profile_accepts_distinct_gemini_gateway() -> Non
     assert result is not None
 
 
+def test_openrouter_embedding_gateway_is_accepted() -> None:
+    profile = ModelProfile(
+        role="embedding",
+        model="gemini-embedding-2",
+        digest="gemini-embedding-digest",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+
+    class OpenRouterEmbeddingGateway:
+        provider = "openrouter"
+
+        async def embed(
+            self,
+            model: str,
+            text: str | Sequence[str],
+            **kwargs: Any,
+        ) -> tuple[tuple[float, ...], ...]:
+            return ((0.0,),)
+
+    result = recommend_tags(
+        "A flooded ruin",
+        file_hash="openrouter-distinct-embedding-gateway",
+        extraction_version="docling-v1",
+        search=FakeSearch([]),
+        candidate_model="inkling-2-mini",
+        decision_model="nimble:9b",
+        gateway=FakeGateway(["flooded ruin"]),
+        embedding_gateway=OpenRouterEmbeddingGateway(),
+        embedding_profile=profile,
+        query_embedding=(0.0,),
+    )
+
+    assert result is not None
+
+
 def test_tag_query_embedding_splits_context_rejections() -> None:
     document_state = "left paragraph\n\nright paragraph"
     profile = ModelProfile(

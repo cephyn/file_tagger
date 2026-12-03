@@ -403,6 +403,44 @@ def test_exact_gemini_embedding_profile_accepts_gemini_embedding_gateway() -> No
     assert service._embedding_gateway is embedding_gateway
 
 
+def test_openrouter_embedding_gateway_is_accepted() -> None:
+    generation_gateway = ProfiledFakeModel("{}")
+
+    class OpenRouterEmbeddingGateway:
+        provider = "openrouter"
+
+        async def embed(
+            self,
+            model: str,
+            text: str | Sequence[str],
+            *,
+            dimensions: int | None = None,
+            truncate: bool = False,
+            keep_alive: float | str | None = "5m",
+        ) -> tuple[tuple[float, ...], ...]:
+            return ((0.0,),)
+
+    embedding_gateway = OpenRouterEmbeddingGateway()
+    profile = ModelProfile(
+        role="embedding",
+        model=GEMINI_EMBEDDING_MODEL,
+        digest="gemini-embedding-digest",
+        context_length=32_768,
+        dimensions=768,
+        capabilities=("embedding",),
+    )
+
+    service = RagService(
+        search=object(),
+        gateway=generation_gateway,
+        embedding_gateway=embedding_gateway,
+        model=GEMINI_GENERATION_MODEL,
+        embedding_profile=profile,
+    )
+
+    assert service._embedding_gateway is embedding_gateway
+
+
 def test_exact_gemini_embedding_profile_rejects_gateway_without_gemini_provider() -> None:
     generation_gateway = ProfiledFakeModel("{}")
 

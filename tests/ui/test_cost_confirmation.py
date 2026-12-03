@@ -9,7 +9,7 @@ from file_tagger.indexing.chunker import DocumentChunk
 from file_tagger.ui.cost_confirmation import CloudCostConfirmationDialog
 
 
-def _estimate():
+def _estimate(provider: str = "gemini"):
     chunk = DocumentChunk(
         stable_id="chunk-1",
         ordinal=0,
@@ -21,7 +21,7 @@ def _estimate():
     return estimate_cloud_cost(
         [chunk],
         document_state="z" * 400,
-        provider="gemini",
+        provider=provider,
     )
 
 
@@ -131,3 +131,22 @@ def test_single_file_dialog_does_not_show_directory_batch_scope_copy(qtbot) -> N
 
     assert dialog.scope_label.text() == ""
     assert "complete directory batch" not in dialog.scope_label.text()
+
+
+def test_openrouter_estimate_requires_confirmation(qtbot) -> None:
+    estimate = _estimate(provider="openrouter")
+    assert estimate.requires_confirmation is True
+    dialog = CloudCostConfirmationDialog(estimate)
+    qtbot.addWidget(dialog)
+
+    assert "OpenRouter" in dialog.windowTitle()
+    assert "Gemini" not in dialog.windowTitle()
+    assert "openrouter/free" in dialog.models_label.text()
+
+    dialog.cancel_button.click()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+
+    dialog = CloudCostConfirmationDialog(estimate)
+    qtbot.addWidget(dialog)
+    dialog.start_button.click()
+    assert dialog.result() == QDialog.DialogCode.Accepted

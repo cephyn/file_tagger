@@ -58,6 +58,7 @@ from .tagging.directory_scan import (
 )
 from .adapters.ollama.gateway import OllamaGateway
 from .adapters.gemini.gateway import GEMINI_EMBEDDING_MODEL
+from .provider_ids import CLOUD_PROVIDERS
 from .ui.cost_confirmation import CloudCostConfirmationDialog
 
 
@@ -459,7 +460,7 @@ class TagSuggester:
                     or selected_embedding_gateway is selected_candidate_gateway
                     or isinstance(selected_embedding_gateway, OllamaGateway)
                     or getattr(selected_embedding_gateway, "provider", None)
-                    != "gemini"
+                    not in CLOUD_PROVIDERS
                 ):
                     raise GeminiUnavailableError(
                         "The Gemini embedding gateway is unavailable."
@@ -548,9 +549,11 @@ class TagSuggester:
         cancellation_check: Callable[[], bool] | None = None,
     ) -> DirectoryScanPreflight:
         runtime_provider = _runtime_provider(self.modern_runtime)
-        provider: Literal["ollama", "gemini"]
+        provider: Literal["ollama", "gemini", "openrouter"]
         if runtime_provider == "gemini":
             provider = "gemini"
+        elif runtime_provider == "openrouter":
+            provider = "openrouter"
         elif runtime_provider == "ollama":
             provider = "ollama"
         else:
@@ -563,6 +566,8 @@ class TagSuggester:
                     configured_provider = None
                 if configured_provider == "gemini":
                     provider = "gemini"
+                elif configured_provider == "openrouter":
+                    provider = "openrouter"
                 elif configured_provider == "ollama":
                     provider = "ollama"
 
@@ -622,7 +627,7 @@ class TagSuggester:
             file_hashes=tuple(scan_file.file_hash for scan_file in scan_files),
             standalone_vision_jobs=standalone_vision_jobs,
         )
-        if provider == "gemini":
+        if provider in CLOUD_PROVIDERS:
             prepare_batch = getattr(
                 self.modern_runtime,
                 "prepare_gemini_directory_batch",
@@ -661,9 +666,9 @@ class TagSuggester:
                     configured_provider = get_provider()
                 except Exception:
                     configured_provider = None
-                if configured_provider in ("ollama", "gemini"):
+                if configured_provider in ("ollama", *CLOUD_PROVIDERS):
                     active_provider = configured_provider
-        if active_provider not in ("ollama", "gemini"):
+        if active_provider not in ("ollama", *CLOUD_PROVIDERS):
             active_provider = "ollama"
         if active_provider != preflight.provider:
             raise DirectoryScanProviderChangedError(
@@ -696,7 +701,7 @@ class TagSuggester:
                     file_hash_override=scan_file.file_hash,
                 )
             except CloudCostConfirmationRequiredError:
-                if preflight.provider == "gemini" and not cost_confirmed:
+                if preflight.provider in CLOUD_PROVIDERS and not cost_confirmed:
                     raise CloudCostConfirmationRequiredError(preflight.estimate)
                 raise
             except (
