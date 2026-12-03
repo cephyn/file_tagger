@@ -5,6 +5,7 @@ from dataclasses import dataclass, fields as dataclass_fields, replace
 from decimal import Decimal
 from hashlib import sha256
 import inspect
+import logging
 from pathlib import Path
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -21,6 +22,9 @@ from ..domain.errors import (
     EmbeddingContextRejectedError,
     IndexTransactionError,
     ModelIncompatibleError,
+    OpenRouterAccessDeniedError,
+    OpenRouterInsufficientCreditsError,
+    OpenRouterRateLimitError,
 )
 from ..extraction.docling_adapter import (
     ExtractedDocument,
@@ -34,6 +38,7 @@ from .repository import IndexingRepository, JobCheckpoint, JobState
 
 CancellationCheck = Callable[[], bool]
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -778,8 +783,17 @@ class IndexingService:
                 self._pause_owned(job_id, lease_token, state)
             )
         except Exception as exc:
+            failure = self._safe_failure(exc)
+            # The stored failure stays generic; the traceback goes only to the application log.
+            logger.error(
+                "Indexing job %s failed with %s (%s).",
+                job_id,
+                type(exc).__name__,
+                failure["code"],
+                exc_info=exc,
+            )
             return IndexingResult.from_state(
-                self._fail_owned(job_id, lease_token, self._safe_failure(exc))
+                self._fail_owned(job_id, lease_token, failure)
             )
 
     def cancel(self, job_id: int) -> IndexingResult:
@@ -1156,6 +1170,24 @@ class IndexingService:
             return {
                 "code": "index_transaction_failed",
                 "summary": "The file index transaction could not be completed.",
+            }
+        if isinstance(exc, OpenRouterInsufficientCreditsError):
+            return {
+                "code": "provider_credits_exhausted",
+                "summary": "OpenRouter reports insufficient credits. Add credits, then resume indexing.",
+            }
+        if isinstance(exc, OpenRouterAccessDeniedError):
+            return {
+                "code": "provider_access_denied",
+                "summary": (
+                    "OpenRouter denied access, often because a spend limit was reached. "
+                    "Check the key, then resume indexing."
+                ),
+            }
+        if isinstance(exc, OpenRouterRateLimitError):
+            return {
+                "code": "provider_rate_limited",
+                "summary": "OpenRouter rate limit was reached. Wait a few minutes, then resume indexing.",
             }
         return {
             "code": "indexing_failed",

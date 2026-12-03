@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from concurrent.futures import TimeoutError
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import struct
@@ -14,6 +15,9 @@ from file_tagger.domain.contracts import ModelProfile
 from file_tagger.domain.errors import (
     EmbeddingContextRejectedError,
     IndexTransactionError,
+    OpenRouterAccessDeniedError,
+    OpenRouterInsufficientCreditsError,
+    OpenRouterRateLimitError,
 )
 from file_tagger.extraction.docling_adapter import ExtractedDocument, ExtractedPage
 from file_tagger.indexing.chunker import DocumentChunk
@@ -1214,6 +1218,113 @@ def test_failure_summary_does_not_persist_exception_message(tmp_path: Path) -> N
         "summary": "Indexing failed before the file revision could be replaced.",
     }
     assert "do-not-store" not in str(repository.state(result.job_id).failure)
+
+
+class RaisingGateway:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def embed(
+        self,
+        model: str,
+        text: str,
+        *,
+        dimensions: int | None = None,
+        truncate: bool = False,
+        keep_alive: str = "5m",
+    ) -> tuple[tuple[float, ...], ...]:
+        del model, text, dimensions, truncate, keep_alive
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "summary_fragment"),
+    [
+        (
+            OpenRouterInsufficientCreditsError("OpenRouter reports insufficient credits (HTTP 402)."),
+            "provider_credits_exhausted",
+            "insufficient credits",
+        ),
+        (
+            OpenRouterAccessDeniedError("OpenRouter denied access (HTTP 403)."),
+            "provider_access_denied",
+            "denied access",
+        ),
+        (
+            OpenRouterRateLimitError("OpenRouter rate limit was exceeded (HTTP 429)."),
+            "provider_rate_limited",
+            "rate limit",
+        ),
+    ],
+)
+def test_openrouter_quota_failures_report_specific_reason(
+    tmp_path: Path,
+    error: Exception,
+    code: str,
+    summary_fragment: str,
+) -> None:
+    database = tmp_path / "provider-quota.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=MutableExtractor(extraction(source, marker="quota", file_hash="one")),
+        embedding_gateway=RaisingGateway(error),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="embeddinggemma-2:270m",
+            digest="sha256:embedding",
+            context_length=1_000,
+            dimensions=256,
+        ),
+    )
+
+    result = service.reindex(source)
+
+    assert result.status == "failed"
+    assert result.failure is not None
+    assert result.failure["code"] == code
+    assert summary_fragment in result.failure["summary"]
+
+
+def test_unexpected_indexing_failure_is_logged_with_exception_type(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database = tmp_path / "logged-failure.sqlite3"
+    source = tmp_path / "guide.md"
+    source.write_text("source", encoding="utf-8")
+    upgrade_database(database)
+    repository = IndexingRepository(create_session_factory(database))
+    service = IndexingService(
+        repository,
+        extractor=FailingExtractor(),
+        embedding_gateway=FixedGateway(),
+        embedding_profile=ModelProfile(
+            role="embedding",
+            model="embeddinggemma-2:270m",
+            digest="sha256:embedding",
+            context_length=1_000,
+            dimensions=256,
+        ),
+    )
+
+    # alembic's fileConfig clears root handlers, which detaches caplog's handler,
+    # so attach it directly to the service logger after the upgrade.
+    service_logger = logging.getLogger("file_tagger.indexing.service")
+    service_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger="file_tagger.indexing.service"):
+            result = service.reindex(source)
+    finally:
+        service_logger.removeHandler(caplog.handler)
+
+    assert result.failure is not None
+    assert result.failure["code"] == "indexing_failed"
+    assert "RuntimeError" in caplog.text
+    assert "do-not-store-this-secret" not in result.failure["summary"]
 
 
 def test_failed_transaction_can_resume_without_losing_retry_state(
